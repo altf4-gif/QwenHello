@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <title>BlockSpy</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <div class="app">
+    <header class="head">
+      <span class="logo">🧩</span>
+      <div class="titles">
+        <div class="name">BlockSpy</div>
+        <div class="sub">инспектор блоков для ИИ</div>
+      </div>
+    </header>
+
+    <div id="status" class="status">Проверяю страницу…</div>
+
+    <div class="row">
+      <span class="label">Блоков собрано</span>
+      <span id="count" class="count">0</span>
+    </div>
+
+    <button id="toggle" class="btn primary" disabled>Включить выбор блоков</button>
+
+    <div class="grid">
+      <button id="copyAll" class="btn" disabled>📋 Копировать всё</button>
+      <button id="clear" class="btn" disabled>Очистить</button>
+    </div>
+
+    <div class="hint">
+      Включите режим, наведите курсор на нужный блок и кликните по нему.
+      Соберите несколько блоков и нажмите «Копировать всё» — вставьте текст в чат с ИИ.
+    </div>
+  </div>
+  <script src="popup.js"></script>
+</body>
+</html>

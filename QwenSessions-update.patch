@@ -1,0 +1,1981 @@
+diff --git a/QwenSessions/QwenHelper/background.js b/QwenSessions/QwenHelper/background.js
+index 4a84e35..7c02436 100644
+--- a/QwenSessions/QwenHelper/background.js
++++ b/QwenSessions/QwenHelper/background.js
+@@ -1,23 +1,23 @@
+ // QwenHelper — фоновый контроллер загрузки (Chrome MV3 + Firefox MV3).
+ //
+ // Следит за загрузкой сайтов из SITES. Если страница не подала сигнал готовности
+-// от своего content-скрипта за отведённое время (10 секунд), контроллер повторяет
+-// попытку:
+-//   - Chrome (chat.qwen.ai):       открывает новую вкладку с чистым адресом сайта (до 3 раз подряд);
+-//   - Firefox (temporary-mail.net): перезагружает вкладку с нарастающей паузой (до 5 раз подряд).
++// (qh-ready) за отведённое время (10 секунд), контроллер НЕ полагается слепо на
++// таймер: он активно опрашивает content-скрипт (qh-ping) и проверяет, реально ли
++// страница уже загружена (как в гостевой сессии, так и в уже авторизованной).
++//
++// Повтор срабатывает ТОЛЬКО если вкладка действительно не загрузилась (страница
++// ошибки браузера chrome-error:// / about:neterror, пустой белый экран, HTTP 5xx,
++// зависший рендер) И в этом окне ещё нет рабочей вкладки этого сайта:
++//   - Chrome (chat.qwen.ai):       открывает новую вкладку с чистым адресом сайта (до 3 раз);
++//   - Firefox (temporary-mail.net): перезагружает вкладку с нарастающей паузой (до 5 раз).
+ //
+ // ВАЖНО: если на странице обнаружена капча (qh-captcha) или пользователь активно
+ // взаимодействует со страницей (qh-activity), перезагрузки и новые вкладки
+ // ставятся на паузу, чтобы не мешать проходить проверку.
+-//
+-// Обычные страницы ошибок браузера (chrome-error://, about:neterror) не получают
+-// content-скрипты, поэтому сигнал готовности оттуда не приходит — срабатывает повтор.
+ 
+ (function () {
+   'use strict';
+ 
+-  var api = (typeof browser !== 'undefined' && browser.tabs) ? browser : chrome;
+-
+   // =========================================================================
+   // НАСТРОЙКИ (при желании правьте прямо здесь)
+   // =========================================================================
+@@ -25,11 +25,14 @@
+   var RELOAD_TIMEOUTS   = [10000, 12000, 15000, 20000, 25000]; // паузы перед повторами 1..N (Firefox)
+   var MAX_RELOADS       = 5;                                   // максимум перезагрузок подряд (Firefox)
+   var MAX_NEW_TABS      = 3;                                   // максимум новых вкладок подряд (Chrome)
+-  var CHAIN_RESET_MS    = 120000;                              // через 2 минуты счётчик неудач сбрасывается
+   var MANUAL_RESET_MS   = 30000;                               // заход позже 30 с после автоповтора = ручной (F5)
+   var COMPLETE_GRACE_MS = 2500;                                // status=complete, а сигнал ещё не пришёл — ждём ещё 2.5 с
+   var LOADING_EXTEND_MS = 5000;                                // если страница всё ещё грузится — даём ещё 5 с
++  var RENDER_WAIT_MS    = 4000;                                // content-скрипт жив, но SPA ещё дорисовывается — ждём 4 с
++  var MAX_RENDER_WAITS  = 3;                                   // сколько раз ждать дорисовку SPA (итого +12 с)
+   var ACTIVITY_GRACE_MS = 10000;                               // если пользователь кликает/вводит на вкладке — не мешаем 10 с
++  var PING_TIMEOUT_MS   = 1500;                                // страховочный таймаут ожидания ответа от вкладки
++  var READY_CACHE_MS    = 5000;                                // память о qh-ready на случай гонки событий при старте
+ 
+   var SITES = [
+     { host: 'chat.qwen.ai',       homeUrl: 'https://chat.qwen.ai/',       action: 'newtab' },
+@@ -38,7 +41,8 @@
+   // =========================================================================
+ 
+   var tabState   = {}; // tabId -> состояние наблюдения
+-  var chainState = {}; // host  -> { count, at } для ограничения новых вкладок
++  var chainState = {}; // (windowId + ':' + host) -> { count, at }
++  var readyCache = {}; // tabId -> { host, at } на случай, если qh-ready пришёл до tabs.onUpdated
+ 
+   function siteFor(url) {
+     if (!url || typeof url !== 'string') { return null; }
+@@ -55,6 +59,119 @@
+     return siteFor(url) !== null;
+   }
+ 
++  function makeChainKey(windowId, host) {
++    return (typeof windowId === 'number' ? String(windowId) : 'global') + ':' + host;
++  }
++
++  function resetChain(windowId, host) {
++    var key = makeChainKey(windowId, host);
++    if (chainState[key]) { delete chainState[key]; }
++    if (typeof windowId === 'number' && chainState[makeChainKey('global', host)]) {
++      delete chainState[makeChainKey('global', host)];
++    }
++  }
++
++  // --- кросс-браузерные обёртки над chrome / browser API ---
++  function sendTabMessage(tabId, payload, cb) {
++    var done = false;
++    var guard = null;
++    function finish(resp) {
++      if (done) { return; }
++      done = true;
++      if (guard !== null) {
++        clearTimeout(guard);
++        guard = null;
++      }
++      try { cb(resp || null); } catch (e) {}
++    }
++
++    guard = setTimeout(function () { finish(null); }, PING_TIMEOUT_MS);
++
++    try {
++      if (typeof chrome !== 'undefined' && chrome.tabs && chrome.tabs.sendMessage) {
++        chrome.tabs.sendMessage(tabId, payload, function (resp) {
++          void chrome.runtime.lastError;
++          finish(resp);
++        });
++        return;
++      }
++      if (typeof browser !== 'undefined' && browser.tabs && browser.tabs.sendMessage) {
++        var p = browser.tabs.sendMessage(tabId, payload);
++        if (p && p.then) {
++          p.then(finish, function () { finish(null); });
++          return;
++        }
++      }
++    } catch (e) {}
++    finish(null);
++  }
++
++  function getTab(tabId, cb) {
++    try {
++      if (typeof chrome !== 'undefined' && chrome.tabs && chrome.tabs.get) {
++        chrome.tabs.get(tabId, function (tab) {
++          void chrome.runtime.lastError;
++          cb(tab || null);
++        });
++        return;
++      }
++      if (typeof browser !== 'undefined' && browser.tabs && browser.tabs.get) {
++        var p = browser.tabs.get(tabId);
++        if (p && p.then) {
++          p.then(function (tab) { cb(tab || null); }, function () { cb(null); });
++          return;
++        }
++      }
++    } catch (e) {}
++    cb(null);
++  }
++
++  function queryTabs(queryInfo, cb) {
++    try {
++      if (typeof chrome !== 'undefined' && chrome.tabs && chrome.tabs.query) {
++        chrome.tabs.query(queryInfo, function (tabs) {
++          void chrome.runtime.lastError;
++          cb(tabs || []);
++        });
++        return;
++      }
++      if (typeof browser !== 'undefined' && browser.tabs && browser.tabs.query) {
++        var p = browser.tabs.query(queryInfo);
++        if (p && p.then) {
++          p.then(function (tabs) { cb(tabs || []); }, function () { cb([]); });
++          return;
++        }
++      }
++    } catch (e) {}
++    cb([]);
++  }
++
++  function createTab(opts) {
++    try {
++      if (typeof chrome !== 'undefined' && chrome.tabs && chrome.tabs.create) {
++        chrome.tabs.create(opts, function () { void chrome.runtime.lastError; });
++        return;
++      }
++      if (typeof browser !== 'undefined' && browser.tabs && browser.tabs.create) {
++        var p = browser.tabs.create(opts);
++        if (p && p.catch) { p.catch(function () {}); }
++      }
++    } catch (e) {}
++  }
++
++  function reloadTab(tabId) {
++    try {
++      if (typeof chrome !== 'undefined' && chrome.tabs && chrome.tabs.reload) {
++        chrome.tabs.reload(tabId, {}, function () { void chrome.runtime.lastError; });
++        return;
++      }
++      if (typeof browser !== 'undefined' && browser.tabs && browser.tabs.reload) {
++        var p = browser.tabs.reload(tabId, {});
++        if (p && p.catch) { p.catch(function () {}); }
++      }
++    } catch (e) {}
++  }
++
+   function clearTimer(s) {
+     if (s && s.timer !== null) {
+       clearTimeout(s.timer);
+@@ -69,6 +186,19 @@
+     delete tabState[tabId];
+   }
+ 
++  function markTabReady(tabId, windowId, host) {
++    var s = tabState[tabId];
++    if (s) {
++      s.ready = true;
++      s.captchaActive = false;
++      clearTimer(s);
++      s.attempts = 0;
++      resetChain(typeof windowId === 'number' ? windowId : s.windowId, s.host);
++    } else if (host) {
++      resetChain(windowId, host);
++    }
++  }
++
+   function timeoutFor(s) {
+     if (s.action === 'reload') {
+       var idx = s.attempts < RELOAD_TIMEOUTS.length ? s.attempts : RELOAD_TIMEOUTS.length - 1;
+@@ -84,37 +214,118 @@
+     }, delayMs);
+   }
+ 
+-  function handleStuck(tabId, tab, s) {
+-    if (s.action === 'newtab') {
+-      // Chrome: открываем новую вкладку с чистым адресом сайта (не копируем возможный битый URL)
+-      var now = Date.now();
+-      var chain = chainState[s.host];
+-      if (!chain || (now - chain.at) > CHAIN_RESET_MS) {
+-        chain = { count: 0, at: now };
+-        chainState[s.host] = chain;
++  // Проверяет, есть ли в этом же окне ДРУГАЯ уже загруженная вкладка с тем же сайтом
++  function hasHealthyTabInWindow(windowId, host, excludeTabId, cb) {
++    var query = (typeof windowId === 'number') ? { windowId: windowId } : {};
++    queryTabs(query, function (tabs) {
++      var candidates = [];
++      for (var i = 0; i < tabs.length; i++) {
++        var t = tabs[i];
++        if (!t || typeof t.id !== 'number' || t.id === excludeTabId || t.discarded) { continue; }
++        var site = siteFor(t.url || t.pendingUrl || '');
++        if (!site || site.host !== host) { continue; }
++        var st = tabState[t.id];
++        if (st && st.ready && !st.captchaActive) {
++          cb(true);
++          return;
++        }
++        if (t.status === 'complete') {
++          candidates.push(t.id);
++        }
+       }
+-      chain.at = now;
+-      if (chain.count >= MAX_NEW_TABS) {
+-        clearWatch(tabId);
++
++      if (candidates.length === 0) {
++        cb(false);
+         return;
+       }
+-      chain.count++;
+ 
+-      var opts = { url: s.homeUrl, active: true };
+-      if (typeof tab.windowId === 'number') { opts.windowId = tab.windowId; }
+-      try {
+-        api.tabs.create(opts, function () { void chrome.runtime.lastError; });
+-      } catch (e) {}
++      var idx = 0;
++      function next() {
++        if (idx >= candidates.length) {
++          cb(false);
++          return;
++        }
++        var cid = candidates[idx++];
++        sendTabMessage(cid, { type: 'qh-ping' }, function (resp) {
++          if (resp && resp.ok && (resp.ready || resp.captcha)) {
++            markTabReady(cid, windowId, host);
++            cb(true);
++            return;
++          }
++          next();
++        });
++      }
++      next();
++    });
++  }
++
++  function openReplacementTab(tabId, tab, s) {
++    var winId = typeof tab.windowId === 'number' ? tab.windowId : s.windowId;
++    var key = makeChainKey(winId, s.host);
++    var chain = chainState[key] || { count: 0, at: Date.now() };
++    chain.at = Date.now();
++    chainState[key] = chain;
++
++    if (chain.count >= MAX_NEW_TABS) {
++      clearWatch(tabId);
++      return;
++    }
++    chain.count++;
++    s.lastAutoAt = Date.now();
++
++    // Прекращаем наблюдение за битой вкладкой, чтобы не дублировать повторы
++    clearWatch(tabId);
++
++    var opts = { url: s.homeUrl, active: true };
++    if (typeof winId === 'number') { opts.windowId = winId; }
++    createTab(opts);
++  }
++
++  function recoverStuckTab(tabId, tab, s) {
++    var cur = tabState[tabId];
++    if (!cur || cur.ready || cur.captchaActive) { return; }
++
++    if (s.action === 'newtab') {
++      var winId = typeof tab.windowId === 'number' ? tab.windowId : s.windowId;
++      // Перед открытием новой вкладки убеждаемся, что в этом окне ещё нет рабочего Qwen
++      hasHealthyTabInWindow(winId, s.host, tabId, function (hasHealthy) {
++        var latest = tabState[tabId];
++        if (!latest || latest.ready || latest.captchaActive) { return; }
++        if (hasHealthy) {
++          clearWatch(tabId);
++          return;
++        }
++        openReplacementTab(tabId, tab, latest);
++      });
+       return;
+     }
+ 
+     // Firefox: перезагружаем текущую вкладку
+-    if (s.attempts >= MAX_RELOADS) { return; }
++    if (s.attempts >= MAX_RELOADS) {
++      clearWatch(tabId);
++      return;
++    }
+     s.attempts++;
+     s.lastAutoAt = Date.now();
+-    try {
+-      api.tabs.reload(tabId, {});
+-    } catch (e) {}
++    reloadTab(tabId);
++  }
++
++  function confirmAndRecover(tabId, tab, s) {
++    // Страница всё ещё активно грузится — один раз даём дополнительное время
++    if (tab.status === 'loading' && !s.loadingExtended) {
++      s.loadingExtended = true;
++      scheduleCheck(tabId, s, LOADING_EXTEND_MS);
++      return;
++    }
++
++    // Вкладка уже «complete», но сигнал мог чуть опоздать — даём короткую фору
++    if (tab.status === 'complete' && !s.confirmed) {
++      s.confirmed = true;
++      scheduleCheck(tabId, s, COMPLETE_GRACE_MS);
++      return;
++    }
++
++    recoverStuckTab(tabId, tab, s);
+   }
+ 
+   function checkTab(tabId) {
+@@ -123,10 +334,18 @@
+     s.timer = null;
+     if (s.ready || s.captchaActive) { return; }
+ 
+-    api.tabs.get(tabId, function (tab) {
+-      void chrome.runtime.lastError;
++    getTab(tabId, function (tab) {
+       if (!tab || tab.discarded) { clearWatch(tabId); return; }
+-      if (s.ready || s.captchaActive) { return; }
++      s = tabState[tabId];
++      if (!s || s.ready || s.captchaActive) { return; }
++
++      if (typeof tab.windowId === 'number') { s.windowId = tab.windowId; }
++
++      var curUrl = tab.pendingUrl || tab.url || '';
++      if (!watched(curUrl)) {
++        clearWatch(tabId);
++        return;
++      }
+ 
+       // Если пользователь недавно взаимодействовал со страницей (клик/ввод/капча) — откладываем
+       var now = Date.now();
+@@ -136,25 +355,43 @@
+         return;
+       }
+ 
+-      // Вкладка уже «complete», но сигнал мог чуть опоздать — даём короткую фору
+-      if (tab.status === 'complete' && !s.confirmed) {
+-        s.confirmed = true;
+-        scheduleCheck(tabId, s, COMPLETE_GRACE_MS);
+-        return;
+-      }
+-
+-      // Страница всё ещё активно грузится — один раз даём дополнительное время
+-      if (tab.status === 'loading' && !s.loadingExtended) {
+-        s.loadingExtended = true;
+-        scheduleCheck(tabId, s, LOADING_EXTEND_MS);
+-        return;
+-      }
++      // Активная проверка: жива ли вкладка и реально ли отрисован интерфейс?
++      // Работает одинаково и для гостевых, и для уже авторизованных сессий Qwen.
++      sendTabMessage(tabId, { type: 'qh-ping' }, function (resp) {
++        var cur = tabState[tabId];
++        if (!cur || cur.ready) { return; }
++
++        if (resp && resp.ok) {
++          if (resp.captcha) {
++            cur.captchaActive = true;
++            clearTimer(cur);
++            return;
++          }
++          if (resp.ready) {
++            markTabReady(tabId, tab.windowId, cur.host);
++            return;
++          }
++          // Content-скрипт отвечает, но интерфейс ещё дорисовывается — подождём
++          if (cur.renderWaits < MAX_RENDER_WAITS) {
++            cur.renderWaits++;
++            scheduleCheck(tabId, cur, RENDER_WAIT_MS);
++            return;
++          }
++        }
+ 
+-      handleStuck(tabId, tab, s);
++        confirmAndRecover(tabId, tab, cur);
++      });
+     });
+   }
+ 
+-  function startWatch(tabId, url) {
++  function pickWatchedUrl(changeInfo, tab) {
++    if (changeInfo.url && watched(changeInfo.url)) { return changeInfo.url; }
++    if (tab.pendingUrl && watched(tab.pendingUrl)) { return tab.pendingUrl; }
++    if (tab.url && watched(tab.url)) { return tab.url; }
++    return changeInfo.url || tab.pendingUrl || tab.url || '';
++  }
++
++  function startWatch(tabId, url, windowId) {
+     var site = siteFor(url);
+     if (!site) {
+       clearWatch(tabId);
+@@ -162,12 +399,21 @@
+     }
+ 
+     var now = Date.now();
++
++    // Если qh-ready только что пришёл до tabs.onUpdated — не запускаем лишнюю слежку
++    var cached = readyCache[tabId];
++    if (cached && cached.host === site.host && (now - cached.at) < READY_CACHE_MS) {
++      resetChain(windowId, site.host);
++      return;
++    }
++
+     var existing = tabState[tabId];
+ 
+     // Chrome иногда шлёт status=loading и следом changeInfo.url для того же захода —
+     // не сбрасываем уже запущенный таймер
+-    if (existing && existing.url === url && !existing.ready && existing.timer !== null &&
+-        (now - existing.startedAt) < 2000) {
++    if (existing && existing.host === site.host && existing.url === url &&
++        !existing.ready && existing.timer !== null && (now - existing.startedAt) < 2500) {
++      if (typeof windowId === 'number') { existing.windowId = windowId; }
+       return;
+     }
+ 
+@@ -175,7 +421,7 @@
+     var lastAutoAt = existing ? existing.lastAutoAt : 0;
+     if (lastAutoAt && (now - lastAutoAt) > MANUAL_RESET_MS) {
+       attempts = 0;
+-      if (chainState[site.host]) { delete chainState[site.host]; }
++      resetChain(typeof windowId === 'number' ? windowId : (existing && existing.windowId), site.host);
+     }
+ 
+     if (existing) { clearTimer(existing); }
+@@ -185,11 +431,13 @@
+       homeUrl: site.homeUrl,
+       host: site.host,
+       action: site.action,
++      windowId: typeof windowId === 'number' ? windowId : (existing ? existing.windowId : null),
+       startedAt: now,
+       attempts: attempts,
+       ready: false,
+       confirmed: false,
+       loadingExtended: false,
++      renderWaits: 0,
+       captchaActive: false,
+       lastActivityAt: existing ? existing.lastActivityAt : 0,
+       timer: null,
+@@ -200,91 +448,109 @@
+   }
+ 
+   // --- события вкладок ---
+-  api.tabs.onUpdated.addListener(function (tabId, changeInfo, tab) {
+-    if (!changeInfo || !tab) { return; }
+-    if (tab.discarded) { clearWatch(tabId); return; }
+-    if (changeInfo.status === 'loading' || (changeInfo.url && tab.status === 'loading')) {
+-      var url = changeInfo.url || tab.url || tab.pendingUrl || '';
+-      startWatch(tabId, url);
+-    }
+-  });
++  if (typeof chrome !== 'undefined' && chrome.tabs && chrome.tabs.onUpdated) {
++    chrome.tabs.onUpdated.addListener(function (tabId, changeInfo, tab) {
++      if (!changeInfo || !tab) { return; }
++      if (tab.discarded) { clearWatch(tabId); return; }
++      if (changeInfo.status === 'loading') {
++        delete readyCache[tabId];
++        var url = pickWatchedUrl(changeInfo, tab);
++        startWatch(tabId, url, tab.windowId);
++      } else if (changeInfo.url && tab.status === 'loading') {
++        var existing = tabState[tabId];
++        if (!existing || existing.url !== changeInfo.url) {
++          var url2 = pickWatchedUrl(changeInfo, tab);
++          startWatch(tabId, url2, tab.windowId);
++        }
++      }
++    });
++  }
+ 
+-  api.tabs.onRemoved.addListener(function (tabId) {
+-    clearWatch(tabId);
+-  });
++  if (typeof chrome !== 'undefined' && chrome.tabs && chrome.tabs.onRemoved) {
++    chrome.tabs.onRemoved.addListener(function (tabId) {
++      delete readyCache[tabId];
++      clearWatch(tabId);
++    });
++  }
+ 
+   // --- сообщения от content-скриптов ---
+-  api.runtime.onMessage.addListener(function (msg, sender) {
+-    if (!msg || typeof msg.type !== 'string') { return; }
+-    if (!sender || !sender.tab || typeof sender.tab.id !== 'number') { return; }
+-
+-    var tabId = sender.tab.id;
+-
+-    if (msg.type === 'qh-ready') {
+-      var s = tabState[tabId];
+-      if (!s) { return; }
+-      s.ready = true;
+-      s.captchaActive = false;
+-      clearTimer(s);
+-      s.attempts = 0;
+-      if (chainState[s.host]) { delete chainState[s.host]; }
+-      return;
+-    }
+-
+-    if (msg.type === 'qh-captcha') {
+-      var cs = tabState[tabId];
+-      if (!cs) {
+-        var msgUrl = (typeof msg.url === 'string' && msg.url) ? msg.url : (sender.tab.url || '');
+-        var site = siteFor(msgUrl);
+-        if (!site) { return; }
+-        cs = {
+-          url: msgUrl,
+-          homeUrl: site.homeUrl,
+-          host: site.host,
+-          action: site.action,
+-          startedAt: Date.now(),
+-          attempts: 0,
+-          ready: false,
+-          confirmed: false,
+-          loadingExtended: false,
+-          captchaActive: false,
+-          lastActivityAt: 0,
+-          timer: null,
+-          lastAutoAt: 0
+-        };
+-        tabState[tabId] = cs;
++  if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onMessage) {
++    chrome.runtime.onMessage.addListener(function (msg, sender, sendResponse) {
++      if (!msg || typeof msg.type !== 'string') { return; }
++      if (!sender || !sender.tab || typeof sender.tab.id !== 'number') { return; }
++
++      var tabId = sender.tab.id;
++      var winId = sender.tab.windowId;
++      var msgUrl = (typeof msg.url === 'string' && msg.url) ? msg.url : (sender.tab.url || '');
++      var site = siteFor(msgUrl);
++
++      if (msg.type === 'qh-ready') {
++        var s = tabState[tabId];
++        if (s) {
++          markTabReady(tabId, winId, s.host);
++        } else if (site) {
++          readyCache[tabId] = { host: site.host, at: Date.now() };
++          resetChain(winId, site.host);
++        }
++        try { sendResponse({ ack: true }); } catch (e) {}
++        return;
+       }
+ 
+-      if (msg.active) {
+-        cs.captchaActive = true;
+-        clearTimer(cs);
+-      } else {
+-        cs.captchaActive = false;
+-        if (!cs.ready) {
+-          scheduleCheck(tabId, cs, timeoutFor(cs));
++      if (msg.type === 'qh-captcha') {
++        var cs = tabState[tabId];
++        if (msg.active) {
++          if (!cs && site) {
++            cs = {
++              url: msgUrl,
++              homeUrl: site.homeUrl,
++              host: site.host,
++              action: site.action,
++              windowId: typeof winId === 'number' ? winId : null,
++              startedAt: Date.now(),
++              attempts: 0,
++              ready: false,
++              confirmed: false,
++              loadingExtended: false,
++              renderWaits: 0,
++              captchaActive: false,
++              lastActivityAt: 0,
++              timer: null,
++              lastAutoAt: 0
++            };
++            tabState[tabId] = cs;
++          }
++          if (cs) {
++            cs.captchaActive = true;
++            clearTimer(cs);
++          }
++        } else if (cs) {
++          cs.captchaActive = false;
++          if (!cs.ready && cs.timer === null) {
++            scheduleCheck(tabId, cs, timeoutFor(cs));
++          }
+         }
++        try { sendResponse({ ack: true }); } catch (e) {}
++        return;
+       }
+-      return;
+-    }
+ 
+-    if (msg.type === 'qh-activity') {
+-      var as = tabState[tabId];
+-      if (as) {
+-        as.lastActivityAt = Date.now();
++      if (msg.type === 'qh-activity') {
++        var as = tabState[tabId];
++        if (as) {
++          as.lastActivityAt = Date.now();
++        }
+       }
+-    }
+-  });
++    });
++  }
+ 
+   // --- при старте / пробуждении смотрим уже открытые грузящиеся вкладки ---
+   function scanOpenTabs() {
+-    api.tabs.query({}, function (tabs) {
+-      void chrome.runtime.lastError;
++    queryTabs({}, function (tabs) {
+       if (!tabs) { return; }
+       for (var i = 0; i < tabs.length; i++) {
+         var t = tabs[i];
+         if (!t || typeof t.id !== 'number' || t.discarded) { continue; }
+         if (t.status === 'loading' && t.url && watched(t.url)) {
+-          startWatch(t.id, t.url);
++          startWatch(t.id, t.url, t.windowId);
+         }
+       }
+     });
+diff --git a/QwenSessions/QwenHelper/manifest.json b/QwenSessions/QwenHelper/manifest.json
+index 4a5a3af..e206d1b 100644
+--- a/QwenSessions/QwenHelper/manifest.json
++++ b/QwenSessions/QwenHelper/manifest.json
+@@ -2,8 +2,8 @@
+   "manifest_version": 3,
+   "name": "QwenHelper — автопомощник сессий",
+   "short_name": "QwenHelper",
+-  "version": "1.1.0",
+-  "description": "Следит за загрузкой сайта (не загрузился за 10 секунд — повтор, не трогает капчу), жмёт «Зарегистрироваться» на Qwen и подбирает gmail на temporary-mail.",
++  "version": "1.2.0",
++  "description": "Следит за загрузкой сайта (активная проверка готовности и капчи, не открывает лишние вкладки на уже загруженных и авторизованных сессиях), жмёт «Зарегистрироваться» на Qwen и подбирает gmail на temporary-mail.",
+   "permissions": ["tabs"],
+   "background": {
+     "service_worker": "background.js",
+diff --git a/QwenSessions/QwenHelper/qwen.js b/QwenSessions/QwenHelper/qwen.js
+index 288991e..8f7696b 100644
+--- a/QwenSessions/QwenHelper/qwen.js
++++ b/QwenSessions/QwenHelper/qwen.js
+@@ -1,8 +1,12 @@
+ // QwenHelper — content-скрипт для https://chat.qwen.ai/
+-// 1) Сообщает фону, что страница загрузилась (qh-ready), чтобы watchdog не открывал лишние вкладки.
+-// 2) Определяет капчу / Access Verification и просит фон поставить повторы на паузу (qh-captcha).
+-// 3) Сообщает о действиях пользователя (qh-activity), чтобы не мешать во время ввода/капчи.
+-// 4) Автоматически жмёт «Зарегистрироваться» (Sign up) в правом верхнем углу, если открыта главная.
++// 1) Сообщает фону, что страница реально загрузилась (qh-ready с подтверждением ack),
++//    независимо от того, выполнен вход в аккаунт или нет.
++// 2) Отвечает на активную проверку фона (qh-ping), чтобы watchdog никогда не открывал
++//    лишние вкладки на уже загруженных и авторизованных сессиях.
++// 3) Определяет капчу / Access Verification и просит фон поставить повторы на паузу (qh-captcha).
++// 4) Сообщает о действиях пользователя (qh-activity), чтобы не мешать во время ввода/капчи.
++// 5) Автоматически жмёт «Зарегистрироваться» (Sign up) в правом верхнем углу,
++//    только если пользователь ещё не авторизован и открыта главная страница.
+ 
+ (function () {
+   'use strict';
+@@ -15,6 +19,7 @@
+   var HYDRATION_DELAY_MS = 1200;  // даём React подключить обработчики к SSR-кнопке
+   var CLICK_RETRY_MS     = 5000;  // пауза перед повторным кликом, если SPA не перешла на /auth
+   var MAX_CLICK_RETRIES  = 3;
++  var ACK_RETRY_DELAYS   = [600, 1500, 3000, 5000];
+ 
+   var CAPTCHA_URL_RE = /(_____tmd_____|[?&]x5sec|punish|captcha)/i;
+   var CAPTCHA_SELECTORS = [
+@@ -46,14 +51,46 @@
+     'подтвердите, что вы не робот',
+     'проверка безопасности'
+   ];
++  var ERROR_PHRASES = [
++    '502 bad gateway',
++    '503 service temporarily unavailable',
++    '503 service unavailable',
++    '504 gateway time-out',
++    '504 gateway timeout',
++    '520 web server is returning an unknown error',
++    '522 connection timed out',
++    '524 a timeout occurred',
++    'this site can’t be reached',
++    "this site can't be reached",
++    'err_connection_',
++    'err_name_not_resolved',
++    'err_timed_out',
++    'err_empty_response'
++  ];
+   var DIALOG_SEL = '[role="dialog"], .ant-modal-wrap, .mms-popup__auth, [class*="auth-modal"]';
++  var UI_READY_SEL = 'textarea, [contenteditable="true"], button, input, form, [role="textbox"], header, nav, aside, main';
+ 
+-  function sendMsg(payload) {
++  function sendMsg(payload, cb) {
+     try {
+       if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.sendMessage) {
+-        chrome.runtime.sendMessage(payload, function () { void chrome.runtime.lastError; });
++        chrome.runtime.sendMessage(payload, function (resp) {
++          var err = chrome.runtime.lastError;
++          if (cb) { cb(!err && !!(resp && resp.ack), resp || null); }
++        });
++        return;
++      }
++      if (typeof browser !== 'undefined' && browser.runtime && browser.runtime.sendMessage) {
++        var p = browser.runtime.sendMessage(payload);
++        if (p && p.then) {
++          p.then(
++            function (resp) { if (cb) { cb(!!(resp && resp.ack), resp || null); } },
++            function () { if (cb) { cb(false, null); } }
++          );
++          return;
++        }
+       }
+     } catch (e) {}
++    if (cb) { cb(false, null); }
+   }
+ 
+   // --- сигнал активности пользователя (не чаще раза в 2 секунды) ---
+@@ -86,6 +123,28 @@
+     }
+   }
+ 
++  // Лёгкая проверка текста без лишнего reflow (для MutationObserver)
++  var cachedText = '';
++  var cachedTextAt = 0;
++  function getSampleText(maxLen, forceFresh) {
++    var now = Date.now();
++    if (!forceFresh && (now - cachedTextAt) < 1000) {
++      return cachedText;
++    }
++    var text = document.title || '';
++    try {
++      if (document.body && document.body.innerText) {
++        var body = document.body.innerText;
++        if (body.length <= maxLen) {
++          text += '\n' + body;
++        }
++      }
++    } catch (e) {}
++    cachedText = text.toLowerCase();
++    cachedTextAt = now;
++    return cachedText;
++  }
++
+   function hasCaptcha() {
+     try {
+       if (CAPTCHA_URL_RE.test(location.href)) { return true; }
+@@ -97,11 +156,7 @@
+         }
+       }
+ 
+-      var sample = (document.title || '') + '\n';
+-      if (document.body && document.body.innerText && document.body.innerText.length < 4000) {
+-        sample += document.body.innerText;
+-      }
+-      var low = sample.toLowerCase();
++      var low = getSampleText(4000, false);
+       for (var k = 0; k < CAPTCHA_PHRASES.length; k++) {
+         if (low.indexOf(CAPTCHA_PHRASES[k]) !== -1) { return true; }
+       }
+@@ -143,17 +198,111 @@
+     return null;
+   }
+ 
+-  // --- синхронизация готовности и капчи с фоном ---
+-  var readySent = false;
++  // Проверка, что страница Qwen реально отрисовалась (работает и для авторизованных, и для гостевых сессий)
++  function isPageReady() {
++    try {
++      if (document.readyState === 'loading') { return false; }
++      if (hasCaptcha()) { return false; }
++
++      // Проверка на пустую / белую страницу
++      var root = document.getElementById('root') || document.getElementById('app') || document.querySelector('main');
++      var bodyText = (document.body && document.body.innerText) ? document.body.innerText.trim() : '';
++
++      // Наличие хотя бы одного видимого элемента интерфейса Qwen (чат, поле ввода, шапка, форма /auth и т.д.)
++      var uiNodes = document.querySelectorAll(UI_READY_SEL);
++      var hasVisibleUI = false;
++      for (var i = 0; i < uiNodes.length; i++) {
++        if (isVisible(uiNodes[i])) {
++          hasVisibleUI = true;
++          break;
++        }
++      }
++
++      if (!hasVisibleUI && bodyText.length < 15) {
++        return false;
++      }
++
++      // Проверка, не является ли короткая страница ошибкой сервера (502/503/504 и т.п.)
++      if (bodyText.length < 1500) {
++        var low = ((document.title || '') + '\n' + bodyText).toLowerCase();
++        for (var k = 0; k < ERROR_PHRASES.length; k++) {
++          if (low.indexOf(ERROR_PHRASES[k]) !== -1) {
++            // На странице ошибки нет полноценного интерфейса чата
++            var hasComposer = document.querySelector('textarea, [contenteditable="true"], button.header-right-auth-button');
++            if (!hasComposer || !isVisible(hasComposer)) {
++              return false;
++            }
++          }
++        }
++      }
++
++      if (root && !isVisible(root) && !hasVisibleUI) {
++        return false;
++      }
++
++      return true;
++    } catch (e) {
++      return false;
++    }
++  }
++
++  // --- надёжная отправка готовности с подтверждением (ack) и повтором ---
++  var readyAcked = false;
++  var readyRetryIdx = 0;
++  var readyRetryTimer = null;
+   var lastCaptchaState = null;
+ 
+-  function sendReadyOnce() {
+-    if (readySent) { return; }
+-    readySent = true;
+-    sendMsg({ type: 'qh-ready', url: location.href });
++  function clearReadyRetry() {
++    if (readyRetryTimer !== null) {
++      clearTimeout(readyRetryTimer);
++      readyRetryTimer = null;
++    }
++  }
++
++  function sendReadyWithAck() {
++    if (readyAcked || hasCaptcha() || !isPageReady()) { return; }
++    clearReadyRetry();
++    sendMsg({ type: 'qh-ready', url: location.href }, function (acked) {
++      if (acked) {
++        readyAcked = true;
++        clearReadyRetry();
++        maybeStopObserver();
++        return;
++      }
++      if (readyRetryIdx < ACK_RETRY_DELAYS.length) {
++        var delay = ACK_RETRY_DELAYS[readyRetryIdx++];
++        readyRetryTimer = window.setTimeout(sendReadyWithAck, delay);
++      }
++    });
++  }
++
++  // --- активный опрос со стороны фона (qh-ping) ---
++  function onRuntimeMessage(msg, sender, sendResponse) {
++    if (!msg || typeof msg.type !== 'string') { return; }
++    if (msg.type === 'qh-ping') {
++      var cap = hasCaptcha();
++      var ready = !cap && isPageReady();
++      try {
++        sendResponse({
++          ok: true,
++          ready: ready,
++          captcha: cap,
++          url: location.href
++        });
++      } catch (e) {}
++      return;
++    }
+   }
+ 
+-  // --- автоклик по кнопке «Зарегистрироваться» ---
++  try {
++    if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onMessage) {
++      chrome.runtime.onMessage.addListener(onRuntimeMessage);
++    } else if (typeof browser !== 'undefined' && browser.runtime && browser.runtime.onMessage) {
++      browser.runtime.onMessage.addListener(onRuntimeMessage);
++    }
++  } catch (e) {}
++
++  // --- автоклик по кнопке «Зарегистрироваться» (только для неавторизованных сессий) ---
+   var clicked = false;
+   var lastPath = '';
+   var retryLeft = MAX_CLICK_RETRIES;
+@@ -191,18 +340,20 @@
+     if (clicked || !canAutoClick()) { return; }
+     clicked = true;
+     lastPath = location.pathname + location.search;
+-    stopButtonWait();
+     try { btn.click(); } catch (e) {}
+     if (retryLeft > 0) { scheduleRetryCheck(); }
++    maybeStopObserver();
+   }
+ 
+-  // --- ожидание появления кнопки + отслеживание капчи ---
+-  var waitTimer  = null;
+-  var waitObs    = null;
+-  var waitStart  = Date.now();
+-  var MAX_WAIT   = 25000;
++  // --- ожидание готовности страницы + кнопки + отслеживание капчи ---
++  var waitTimer   = null;
++  var waitObs     = null;
++  var waitStart   = Date.now();
++  var lastDomRun  = 0;
++  var MAX_WAIT    = 25000;
++  var LOGGED_IN_IDLE_STOP_MS = 6000;
+ 
+-  function stopButtonWait() {
++  function stopObserverAndTimer() {
+     if (waitTimer !== null) {
+       clearInterval(waitTimer);
+       waitTimer = null;
+@@ -213,16 +364,34 @@
+     }
+   }
+ 
++  function maybeStopObserver() {
++    if (!readyAcked) { return; }
++    if (clicked || isAuthPage()) {
++      stopObserverAndTimer();
++      return;
++    }
++    // Если страница давно отрисована, вход выполнен (кнопки регистрации нет) —
++    // отключаем тяжёлый MutationObserver, чтобы не тормозить стриминг ответов Qwen
++    if ((Date.now() - waitStart) > LOGGED_IN_IDLE_STOP_MS && !findSignupButton()) {
++      stopObserverAndTimer();
++      return;
++    }
++    if ((Date.now() - waitStart) > MAX_WAIT) {
++      stopObserverAndTimer();
++    }
++  }
++
+   function tryClickIfReady() {
+     if (clicked) { return; }
+     if (!canAutoClick()) { return; }
+     var btn = findSignupButton();
+     if (!btn) { return; }
+-    if ((Date.now() - waitStart) < HYDRATION_DELAY_MS) { return; }
++    if ((Date.now() - waitStart) < (HYDRATION_DELAY_MS - 20)) { return; }
+     clickButton(btn);
+   }
+ 
+-  function onDomCheck() {
++  function runDomCheck() {
++    lastDomRun = Date.now();
+     var cap = hasCaptcha();
+     if (cap !== lastCaptchaState) {
+       lastCaptchaState = cap;
+@@ -231,30 +400,45 @@
+         clearRetry();
+         return;
+       }
+-      sendReadyOnce();
++      sendReadyWithAck();
++    } else if (!readyAcked && !cap) {
++      sendReadyWithAck();
+     }
+ 
+     if (!clicked) {
+       if (isAuthPage() || (Date.now() - waitStart) > MAX_WAIT) {
+-        stopButtonWait();
++        maybeStopObserver();
+         return;
+       }
+       tryClickIfReady();
+     }
++    maybeStopObserver();
+   }
+ 
++  function onDomMutation() {
++    if ((Date.now() - lastDomRun) < 400) { return; }
++    runDomCheck();
++  }
++
++  // При возврате из bfcache повторно подтверждаем готовность
++  window.addEventListener('pageshow', function () {
++    readyAcked = false;
++    readyRetryIdx = 0;
++    sendReadyWithAck();
++  });
++
+   // --- старт ---
+   var initialCaptcha = hasCaptcha();
+   lastCaptchaState = initialCaptcha;
+   sendMsg({ type: 'qh-captcha', active: initialCaptcha, url: location.href });
+   if (!initialCaptcha) {
+-    sendReadyOnce();
++    sendReadyWithAck();
+   }
+ 
+   waitStart = Date.now();
+-  waitTimer = window.setInterval(onDomCheck, 1000);
++  waitTimer = window.setInterval(runDomCheck, 1000);
+   if (typeof MutationObserver !== 'undefined') {
+-    waitObs = new MutationObserver(onDomCheck);
++    waitObs = new MutationObserver(onDomMutation);
+     try {
+       waitObs.observe(document.documentElement || document.body, {
+         childList: true,
+diff --git a/QwenSessions/QwenHelper/tempmail.js b/QwenSessions/QwenHelper/tempmail.js
+index a0f8662..c345477 100644
+--- a/QwenSessions/QwenHelper/tempmail.js
++++ b/QwenSessions/QwenHelper/tempmail.js
+@@ -1,5 +1,6 @@
+ // QwenHelper — content-скрипт для temporary-mail.net
+-// 1) Сообщает фону, что страница загрузилась (qh-ready), чтобы watchdog не перезагружал её зря.
++// 1) Сообщает фону, что страница реально загрузилась (qh-ready с подтверждением ack)
++//    и отвечает на активную проверку фона (qh-ping), чтобы watchdog не перезагружал её зря.
+ // 2) Определяет капчу (Cloudflare Turnstile / reCAPTCHA / hCaptcha) и ставит watchdog на паузу (qh-captcha).
+ // 3) Сообщает о действиях пользователя (qh-activity), чтобы не мешать во время ввода/капчи.
+ // 4) Автоматически открывает «Change» (#modalChange), пока не выпадет @gmail.com, затем жмёт «Activate» (.activeBtn).
+@@ -20,6 +21,7 @@
+   var MODAL_WAIT_MS     = 10000; // сколько ждём появления окна/кнопки Change
+   var MAX_CHANGES       = 40;    // предохранитель от бесконечного цикла
+   var MAX_ACTIVATIONS   = 3;     // предохранитель от повторных нажатий Activate
++  var ACK_RETRY_DELAYS   = [600, 1500, 3000, 5000];
+ 
+   var CAPTCHA_URL_RE = /(challenges\.cloudflare\.com|cdn-cgi\/challenge|__cf_chl)/i;
+   var CAPTCHA_SELECTORS = [
+@@ -42,17 +44,41 @@
+     'подтвердите, что вы не робот',
+     'проверка безопасности'
+   ];
++  var ERROR_PHRASES = [
++    '502 bad gateway',
++    '503 service temporarily unavailable',
++    '503 service unavailable',
++    '504 gateway time-out',
++    '504 gateway timeout',
++    'err_connection_',
++    'err_timed_out'
++  ];
+ 
+   function sleep(ms) {
+     return new Promise(function (resolve) { window.setTimeout(resolve, ms); });
+   }
+ 
+-  function sendMsg(payload) {
++  function sendMsg(payload, cb) {
+     try {
+       if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.sendMessage) {
+-        chrome.runtime.sendMessage(payload, function () { void chrome.runtime.lastError; });
++        chrome.runtime.sendMessage(payload, function (resp) {
++          var err = chrome.runtime.lastError;
++          if (cb) { cb(!err && !!(resp && resp.ack), resp || null); }
++        });
++        return;
++      }
++      if (typeof browser !== 'undefined' && browser.runtime && browser.runtime.sendMessage) {
++        var p = browser.runtime.sendMessage(payload);
++        if (p && p.then) {
++          p.then(
++            function (resp) { if (cb) { cb(!!(resp && resp.ack), resp || null); } },
++            function () { if (cb) { cb(false, null); } }
++          );
++          return;
++        }
+       }
+     } catch (e) {}
++    if (cb) { cb(false, null); }
+   }
+ 
+   // --- сигнал активности пользователя (не чаще раза в 2 секунды) ---
+@@ -117,16 +143,84 @@
+     return isModalOpen() || !!document.querySelector(CHANGE_SEL);
+   }
+ 
+-  function sendReadyOnce() {
+-    if (sendReadyOnce._sent) { return; }
+-    sendReadyOnce._sent = true;
+-    sendMsg({ type: 'qh-ready', url: location.href });
++  function isPageReady() {
++    try {
++      if (document.readyState === 'loading') { return false; }
++      if (hasCaptcha()) { return false; }
++      if (document.querySelector(EMAIL_SEL) || document.querySelector(CHANGE_SEL)) {
++        return true;
++      }
++      var bodyText = (document.body && document.body.innerText) ? document.body.innerText.trim() : '';
++      if (bodyText.length < 30) { return false; }
++      if (bodyText.length < 1500) {
++        var low = ((document.title || '') + '\n' + bodyText).toLowerCase();
++        for (var k = 0; k < ERROR_PHRASES.length; k++) {
++          if (low.indexOf(ERROR_PHRASES[k]) !== -1) { return false; }
++        }
++      }
++      return true;
++    } catch (e) {
++      return false;
++    }
+   }
+ 
+-  // --- постоянное наблюдение за капчей (не трогаем watchdog, пока видна капча) ---
++  // --- надёжная отправка готовности с подтверждением (ack) ---
++  var readyAcked = false;
++  var readyRetryIdx = 0;
++  var readyRetryTimer = null;
+   var lastCaptchaState = null;
+   var finished = false;
+ 
++  function clearReadyRetry() {
++    if (readyRetryTimer !== null) {
++      clearTimeout(readyRetryTimer);
++      readyRetryTimer = null;
++    }
++  }
++
++  function sendReadyOnce() {
++    if (readyAcked || hasCaptcha() || !isPageReady()) { return; }
++    clearReadyRetry();
++    sendMsg({ type: 'qh-ready', url: location.href }, function (acked) {
++      if (acked) {
++        readyAcked = true;
++        clearReadyRetry();
++        return;
++      }
++      if (readyRetryIdx < ACK_RETRY_DELAYS.length) {
++        var delay = ACK_RETRY_DELAYS[readyRetryIdx++];
++        readyRetryTimer = window.setTimeout(sendReadyOnce, delay);
++      }
++    });
++  }
++
++  // --- активный опрос со стороны фона (qh-ping) ---
++  function onRuntimeMessage(msg, sender, sendResponse) {
++    if (!msg || typeof msg.type !== 'string') { return; }
++    if (msg.type === 'qh-ping') {
++      var cap = hasCaptcha();
++      var ready = !cap && isPageReady();
++      try {
++        sendResponse({
++          ok: true,
++          ready: ready,
++          captcha: cap,
++          url: location.href
++        });
++      } catch (e) {}
++      return;
++    }
++  }
++
++  try {
++    if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onMessage) {
++      chrome.runtime.onMessage.addListener(onRuntimeMessage);
++    } else if (typeof browser !== 'undefined' && browser.runtime && browser.runtime.onMessage) {
++      browser.runtime.onMessage.addListener(onRuntimeMessage);
++    }
++  } catch (e) {}
++
++  // --- постоянное наблюдение за капчей (не трогаем watchdog, пока видна капча) ---
+   function syncCaptchaState() {
+     var cap = hasCaptcha();
+     if (cap !== lastCaptchaState) {
+@@ -145,6 +239,12 @@
+     sendReadyOnce();
+   }
+ 
++  window.addEventListener('pageshow', function () {
++    readyAcked = false;
++    readyRetryIdx = 0;
++    sendReadyOnce();
++  });
++
+   if (typeof MutationObserver !== 'undefined') {
+     try {
+       var capObs = new MutationObserver(syncCaptchaState);
+@@ -194,6 +294,7 @@
+ 
+   async function main() {
+     await waitForCaptchaClear();
++    await waitFor(isPageReady, 10000);
+     sendReadyOnce();
+ 
+     var changeBtn = document.querySelector(CHANGE_SEL);
+diff --git a/QwenSessions/QwenSessions.ps1 b/QwenSessions/QwenSessions.ps1
+index 40766ad..093b816 100644
+--- a/QwenSessions/QwenSessions.ps1
++++ b/QwenSessions/QwenSessions.ps1
+@@ -1,16 +1,21 @@
+ ﻿<#
+     QwenSessions.ps1 — мультисессии Chrome (монитор 1) + Firefox (монитор 2)
+     -------------------------------------------------------------------------
+-    Chrome : N сессий Qwen-1..Qwen-N на основном мониторе (chat.qwen.ai)
+-    Firefox: N сессий Qwen-1..Qwen-N на втором мониторе (temporary-mail.net)
++    Chrome : N сессий Qwen-1..Qwen-N (или любые выбранные/новые Qwen-5, 6, ...)
++             на основном мониторе (chat.qwen.ai)
++    Firefox: N сессий Qwen-1..Qwen-N (или новые Qwen-5, 6, ...)
++             на втором мониторе (temporary-mail.net)
+              + автоматическая установка Censor Tracker и прокси для доменов
+                из $ProxyDomains (по умолчанию temporary-mail.net)
+     Профили (логины, cookies, вкладки) сохраняются между запусками.
+ 
+     Автопомощник QwenHelper (расширение, подключается автоматически):
+-      • сайт не загрузился за 10 секунд — Chrome откроет новую вкладку с тем же
+-        сайтом, Firefox перезагрузит вкладку (во время капчи повторы на паузе);
+-      • Qwen — сразу нажимает «Зарегистрироваться»;
++      • сайт не загрузился за 10 секунд — сначала активно проверяет вкладку
++        (работает и для уже авторизованных сессий Qwen, не открывая лишних
++        вкладок на загруженных страницах; во время капчи повторы на паузе),
++        а если страница действительно не загрузилась — Chrome откроет новую
++        вкладку с тем же сайтом, Firefox перезагрузит вкладку;
++      • Qwen — сразу нажимает «Зарегистрироваться» (если вход ещё не выполнен);
+       • temporary-mail — жмёт «Change», пока в поле не появится адрес @gmail.com,
+         затем «Activate».
+ 
+@@ -18,17 +23,26 @@
+     BlockSpy — кликаете по блокам страницы и копируете их HTML/CSS/XPath,
+     чтобы передать ИИ для автоматизации.
+ 
+-    Запуск:  QwenSessions.bat              -> меню
+-             QwenSessions.bat 2            -> Chrome x2 + Firefox x2
+-             QwenSessions.bat 4            -> Chrome x4 + Firefox x4
+-             QwenSessions.bat 3 chrome     -> только Chrome
+-             QwenSessions.bat 2 firefox    -> только Firefox
++    Пункт меню 8 «Создать новые сессии далее»: автоматически продолжает
++    нумерацию после уже существующих профилей (например Qwen-5, Qwen-6, ...),
++    не трогая уже созданные и авторизованные Qwen-1..4, либо открывает
++    указанный диапазон (напр. 5-8) / список номеров (напр. 5,6,9).
++
++    Запуск:  QwenSessions.bat                  -> меню
++             QwenSessions.bat 2                -> Chrome x2 + Firefox x2 (Qwen-1..2)
++             QwenSessions.bat 4                -> Chrome x4 + Firefox x4 (Qwen-1..4)
++             QwenSessions.bat 3 chrome         -> только Chrome (Qwen-1..3)
++             QwenSessions.bat 2 firefox        -> только Firefox (Qwen-1..2)
++             QwenSessions.bat new 2            -> 2 новых профиля после существующих (напр. Qwen-5, 6)
++             QwenSessions.bat 2 new chrome     -> 2 новых профиля только Chrome
++             QwenSessions.bat 5-8              -> открыть/создать профили Qwen-5..Qwen-8
++             QwenSessions.bat 5-8 firefox      -> открыть/создать Qwen-5..Qwen-8 только в Firefox
+ #>
+ 
+ param(
+-    [int]$Count = 0,
+-    [ValidateSet('both', 'chrome', 'firefox')]
+-    [string]$Target = 'both'
++    [string]$Arg1 = '',
++    [string]$Arg2 = '',
++    [string]$Arg3 = ''
+ )
+ 
+ $ErrorActionPreference = 'Stop'
+@@ -44,13 +58,13 @@ $CensorTrackerId      = '{5d0d1f87-5991-42d3-98c3-54878ead1ed1}'
+ $CensorTrackerXpiUrl  = 'https://addons.mozilla.org/firefox/downloads/latest/censor-tracker/latest.xpi'
+ 
+ # Автопомощник QwenHelper (расширение подключается автоматически):
+-#   • не загрузился за 10 секунд — Chrome откроет новую вкладку с тем же сайтом,
+-#     Firefox перезагрузит вкладку (во время капчи повторы ставятся на паузу);
+-#   • Qwen — автоклик по кнопке «Зарегистрироваться»;
++#   • не загрузился за 10 секунд — активная проверка готовности (не трогает
++#     уже загруженные и авторизованные сессии и капчу), затем повтор;
++#   • Qwen — автоклик по кнопке «Зарегистрироваться» (если не выполнен вход);
+ #   • temporary-mail — «Change», пока не появится адрес @gmail.com, затем «Activate».
+ $HelperEnabled = $true
+ 
+-$MaxSessions = 12                               # максимум сессий за раз
++$MaxSessions = 12                               # максимум окон за один запуск (номера Qwen-N не ограничены 12)
+ $Gap         = 2                                # зазор между окнами, px
+ 
+ $RootDir     = Join-Path $env:LOCALAPPDATA 'QwenSessions'
+@@ -791,7 +805,14 @@ function Test-ChromeSessionExists {
+         if ($latest.Length -lt 64) { return $false }
+ 
+         # Убеждаемся, что в последней сессии действительно есть открытый веб-адрес (http/https)
+-        $bytes = [System.IO.File]::ReadAllBytes($latest.FullName)
++        # Открываем с FileShare.ReadWrite, чтобы не спотыкаться о временную блокировку файла
++        $fs = [System.IO.FileStream]::new($latest.FullName, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
++        try {
++            $bytes = New-Object byte[] $fs.Length
++            [void]$fs.Read($bytes, 0, $bytes.Length)
++        } finally {
++            $fs.Dispose()
++        }
+         $ascii = [System.Text.Encoding]::ASCII.GetString($bytes)
+         if ($ascii.IndexOf('http://', [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+             $ascii.IndexOf('https://', [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+@@ -808,6 +829,31 @@ function Test-ChromeSessionExists {
+     }
+ }
+ 
++function Test-ChromeProfileRunning {
++    param([string]$ProfilePath)
++
++    try {
++        $procs = Get-CimInstance -ClassName Win32_Process -Filter "Name='chrome.exe'" -ErrorAction Stop
++    } catch {
++        return $false
++    }
++
++    $needleQuote = $ProfilePath + '"'
++    $needleSlash = $ProfilePath + '\'
++    $needleSpace = $ProfilePath + ' '
++    foreach ($p in $procs) {
++        $cl = $p.CommandLine
++        if (-not $cl) { continue }
++        if ($cl.IndexOf($needleQuote, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -or
++            $cl.IndexOf($needleSlash, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -or
++            $cl.IndexOf($needleSpace, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -or
++            $cl.TrimEnd().EndsWith($ProfilePath, [System.StringComparison]::OrdinalIgnoreCase)) {
++            return $true
++        }
++    }
++    return $false
++}
++
+ # Есть ли в профиле Firefox сохранённая сессия, которую браузер восстановит при старте
+ function Test-FirefoxSessionExists {
+     param([string]$ProfilePath)
+@@ -985,18 +1031,29 @@ function Invoke-InspectorMode {
+ # ---------------------------- запуск Chrome ----------------------------
+ function Start-ChromeSessions {
+     param(
+-        [int]$N,
++        [int[]]$ProfileNumbers,
+         [string]$Exe,
+         [System.Drawing.Rectangle]$Area,
+         [string]$ExtensionPath
+     )
+ 
+-    $tiles = @(Get-Tiles -Area $Area -N $N -Gap $Gap)
++    $launched = New-Object System.Collections.Generic.List[int]
++    if ($ProfileNumbers.Count -eq 0) {
++        return [pscustomobject]@{ Launched = $launched.ToArray() }
++    }
++
++    $tiles = @(Get-Tiles -Area $Area -N $ProfileNumbers.Count -Gap $Gap)
+ 
+-    for ($i = 1; $i -le $N; $i++) {
+-        $info        = Initialize-ChromeProfile -Index $i
++    for ($k = 0; $k -lt $ProfileNumbers.Count; $k++) {
++        $idx         = $ProfileNumbers[$k]
++        $info        = Initialize-ChromeProfile -Index $idx
+         $profilePath = $info.Path
+-        $tile        = $tiles[$i - 1]
++        $tile        = $tiles[$k]
++
++        if (Test-ChromeProfileRunning -ProfilePath $profilePath) {
++            Write-Warn ("   Chrome  Qwen-{0}   уже запущен — пропускаю (закройте окно, чтобы перезапустить)." -f $idx)
++            continue
++        }
+ 
+         $argList = @(
+             "--user-data-dir=`"$profilePath`"",
+@@ -1020,31 +1077,36 @@ function Start-ChromeSessions {
+         $argList += "--window-size=$($tile.Width),$($tile.Height)"
+ 
+         Start-Process -FilePath $Exe -ArgumentList $argList | Out-Null
+-        Write-Host ("   Chrome  Qwen-{0}   окно {1}x{2} @ {3},{4}" -f $i, $tile.Width, $tile.Height, $tile.X, $tile.Y) -ForegroundColor DarkGray
++        $launched.Add($idx)
++        Write-Host ("   Chrome  Qwen-{0}   окно {1}x{2} @ {3},{4}" -f $idx, $tile.Width, $tile.Height, $tile.X, $tile.Y) -ForegroundColor DarkGray
+         Start-Sleep -Milliseconds 500
+     }
++
++    return [pscustomobject]@{ Launched = $launched.ToArray() }
+ }
+ 
+ # ---------------------------- запуск Firefox ---------------------------
+ function Start-FirefoxSessions {
+     param(
+-        [int]$N,
++        [int[]]$ProfileNumbers,
+         [string]$Exe
+     )
+ 
+-    $since = (Get-Date).AddSeconds(-2)
++    $since    = (Get-Date).AddSeconds(-2)
++    $launched = New-Object System.Collections.Generic.List[int]
+ 
+-    for ($i = 1; $i -le $N; $i++) {
+-        $info = Initialize-FirefoxProfile -Index $i
++    foreach ($idx in $ProfileNumbers) {
++        $info = Initialize-FirefoxProfile -Index $idx
+         $argList = @('-no-remote', '-profile', "`"$($info.Path)`"")
+         if ($info.IsNew -or (-not (Test-FirefoxSessionExists -ProfilePath $info.Path))) {
+             $argList += $FirefoxUrl
+         }
+         Start-Process -FilePath $Exe -ArgumentList $argList | Out-Null
+-        Write-Host ("   Firefox Qwen-{0}   профиль {1}" -f $i, $info.Path) -ForegroundColor DarkGray
++        $launched.Add($idx)
++        Write-Host ("   Firefox Qwen-{0}   профиль {1}" -f $idx, $info.Path) -ForegroundColor DarkGray
+         Start-Sleep -Milliseconds 400
+     }
+-    return $since
++    return [pscustomobject]@{ Since = $since; Launched = $launched.ToArray() }
+ }
+ 
+ # --------------- поиск окон браузера по профилю Qwen-N -----------------
+@@ -1067,8 +1129,11 @@ function Get-BrowserWindowMap {
+         if (-not $cl) { continue }
+         if ($cl.IndexOf($PathMarker, [System.StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
+ 
+-        $m = [regex]::Match($cl, 'Qwen-(\d+)')
+-        if (-not $m.Success) { continue }
++        $m = [regex]::Match($cl, '[\\/]Qwen-(\d+)(?=["\s\\/]|$)')
++        if (-not $m.Success) {
++            $m = [regex]::Match($cl, 'Qwen-(\d+)')
++            if (-not $m.Success) { continue }
++        }
+         $idx = [int]$m.Groups[1].Value
+ 
+         $proc = Get-Process -Id $p.ProcessId -ErrorAction SilentlyContinue
+@@ -1095,43 +1160,55 @@ function Set-BrowserWindowLayout {
+     param(
+         [string]$ProcessName,
+         [string]$PathMarker,
+-        [int]$Expected,
++        [int[]]$ProfileNumbers,
+         [System.Drawing.Rectangle[]]$Tiles,
+         [datetime]$Since,
+         [string]$Label
+     )
+ 
++    $expected = $ProfileNumbers.Count
++    if ($expected -eq 0) { return }
++
++    $tileByProfile = @{}
++    for ($k = 0; $k -lt $expected; $k++) {
++        $tileByProfile[$ProfileNumbers[$k]] = $Tiles[$k]
++    }
++
+     Write-Host ("   {0}: размещаю окна по сетке..." -f $Label) -ForegroundColor DarkGray
+ 
+     $deadline = (Get-Date).AddSeconds(45)
+     $map = @{}
++    $found = 0
+     while ((Get-Date) -lt $deadline) {
+         $map = Get-BrowserWindowMap -ProcessName $ProcessName -PathMarker $PathMarker -Since $Since
+-        if ($map.Count -ge $Expected) { break }
++        $found = 0
++        foreach ($idx in $ProfileNumbers) {
++            if ($map.ContainsKey($idx)) { $found++ }
++        }
++        if ($found -ge $expected) { break }
+         Start-Sleep -Milliseconds 700
+     }
+ 
+-    if ($map.Count -eq 0) {
++    if ($found -eq 0) {
+         Write-Warn ("   {0}: окна не найдены. Возможно, браузер уже был запущен с этими профилями — закройте его и попробуйте снова." -f $Label)
+         return
+     }
+ 
+     # применяем дважды: браузер может восстановить своё положение после старта
+     for ($pass = 1; $pass -le 2; $pass++) {
+-        foreach ($idx in $map.Keys) {
+-            $tileIndex = $idx - 1
+-            if ($tileIndex -lt 0 -or $tileIndex -ge $Tiles.Count) { continue }
+-            $t = $Tiles[$tileIndex]
++        foreach ($idx in $ProfileNumbers) {
++            if (-not $map.ContainsKey($idx)) { continue }
++            $t = $tileByProfile[$idx]
+             $flags = 0x0004 -bor 0x0010   # SWP_NOZORDER | SWP_NOACTIVATE
+             [void][Qwen.Native]::SetWindowPos($map[$idx].Handle, [IntPtr]::Zero, $t.X, $t.Y, $t.Width, $t.Height, $flags)
+         }
+         if ($pass -lt 2) { Start-Sleep -Milliseconds 1500 }
+     }
+ 
+-    if ($map.Count -lt $Expected) {
+-        Write-Warn ("   {0}: размещено окон {1} из {2}." -f $Label, $map.Count, $Expected)
++    if ($found -lt $expected) {
++        Write-Warn ("   {0}: размещено окон {1} из {2}." -f $Label, $found, $expected)
+     } else {
+-        Write-Ok ("   {0}: окон размещено: {1}." -f $Label, $map.Count)
++        Write-Ok ("   {0}: окон размещено: {1}." -f $Label, $found)
+     }
+ }
+ 
+@@ -1190,21 +1267,262 @@ function Set-WindowForProfile {
+     Write-Ok ("   {0}: окно размещено." -f $Label)
+ }
+ 
++# ----------------------- профили и выбор номеров ------------------------
++function Format-ProfileList {
++    param([int[]]$Numbers)
++
++    if (-not $Numbers -or $Numbers.Count -eq 0) { return 'нет' }
++    if ($Numbers.Count -gt 8 -and (($Numbers[$Numbers.Count - 1] - $Numbers[0] + 1) -eq $Numbers.Count)) {
++        return ("Qwen-{0}..Qwen-{1}" -f $Numbers[0], $Numbers[$Numbers.Count - 1])
++    }
++    return (($Numbers | ForEach-Object { "Qwen-$_" }) -join ', ')
++}
++
++function Get-ExistingProfiles {
++    param([string]$BaseDir)
++
++    $nums = New-Object System.Collections.Generic.List[int]
++    if (-not (Test-Path -LiteralPath $BaseDir)) { return ,@() }
++
++    try {
++        $dirs = @(Get-ChildItem -LiteralPath $BaseDir -Directory -Filter 'Qwen-*' -ErrorAction Stop)
++        foreach ($d in $dirs) {
++            if ($d.Name -match '^Qwen-(\d+)$') {
++                $n = [int]$Matches[1]
++                if ($n -ge 1) { $nums.Add($n) }
++            }
++        }
++    } catch { }
++
++    return ,@($nums | Sort-Object -Unique)
++}
++
++function Get-ProfileSummary {
++    $chromeNums  = @(Get-ExistingProfiles -BaseDir $ChromeRoot)
++    $firefoxNums = @(Get-ExistingProfiles -BaseDir $FirefoxRoot)
++    $combined    = @($chromeNums) + @($firefoxNums)
++    $unique      = @($combined | Sort-Object -Unique)
++
++    $maxNum = 0
++    if ($unique.Count -gt 0) {
++        $maxNum = [int](($unique | Measure-Object -Maximum).Maximum)
++    }
++
++    return [pscustomobject]@{
++        ChromeExisting  = $chromeNums
++        FirefoxExisting = $firefoxNums
++        AllExisting     = $unique
++        MaxNumber       = $maxNum
++        NextNumber      = $maxNum + 1
++    }
++}
++
++function Resolve-NewProfileNumbers {
++    param(
++        [string]$Spec,
++        [int]$StartNumber = 1
++    )
++
++    $clean = ($Spec -replace '(?i)\bqwen-', '').Trim()
++    if ($clean -eq '') { $clean = '2' }
++
++    if ($StartNumber -lt 1) { $StartNumber = 1 }
++
++    # Диапазон: например 5-8 или 5..8
++    if ($clean -match '^\s*(\d+)\s*(?:-|\.\.)\s*(\d+)\s*$') {
++        $from = [int]$Matches[1]
++        $to   = [int]$Matches[2]
++        if ($from -lt 1) { throw 'Номер профиля должен быть не меньше 1.' }
++        if ($to -lt $from) { throw 'Конечный номер диапазона должен быть не меньше начального.' }
++        $span = $to - $from + 1
++        if ($span -gt $MaxSessions) {
++            throw "За один запуск можно открыть не больше $MaxSessions окон (в диапазоне $from-$to — $span)."
++        }
++        return ,@($from..$to)
++    }
++
++    # Список через запятую/точку с запятой: например 5,6,9
++    if ($clean -match '[,;]') {
++        $parts = @($clean -split '[,;]')
++        $list  = New-Object System.Collections.Generic.List[int]
++        foreach ($p in $parts) {
++            $t = $p.Trim()
++            if ($t -eq '') { continue }
++            if ($t -notmatch '^\d+$') {
++                throw "Некорректный номер профиля: '$t'. Укажите числа через запятую, например 5,6,9."
++            }
++            $v = [int]$t
++            if ($v -lt 1) { throw 'Номер профиля должен быть не меньше 1.' }
++            if (-not $list.Contains($v)) { $list.Add($v) }
++        }
++        if ($list.Count -eq 0) {
++            throw 'Укажите хотя бы один номер профиля.'
++        }
++        if ($list.Count -gt $MaxSessions) {
++            throw "За один запуск можно открыть не больше $MaxSessions окон."
++        }
++        return ,@($list.ToArray() | Sort-Object)
++    }
++
++    # Одно число N -> N новых профилей, начиная с $StartNumber
++    if ($clean -match '^\d+$') {
++        $cnt = [int]$clean
++        if ($cnt -lt 1 -or $cnt -gt $MaxSessions) {
++            throw "Введите количество от 1 до $MaxSessions, диапазон (напр. 5-8) или список через запятую (напр. 5,6,9)."
++        }
++        $end = $StartNumber + $cnt - 1
++        return ,@($StartNumber..$end)
++    }
++
++    throw "Не удалось разобрать '$Spec'. Введите число (напр. 2 или 4), диапазон (напр. 5-8) или список через запятую (напр. 5,6,9)."
++}
++
++function Test-IsTargetKind {
++    param([string]$Value)
++    return ($Value -eq 'both' -or $Value -eq 'chrome' -or $Value -eq 'firefox')
++}
++
++function Read-TargetKind {
++    Write-Host ''
++    Write-Host '   Браузеры:' -ForegroundColor DarkCyan
++    Write-Host '     1. Chrome + Firefox (Enter)'
++    Write-Host '     2. Только Chrome'
++    Write-Host '     3. Только Firefox'
++    $t = [string](Read-Host '   Выбор')
++    $t = $t.Trim()
++    switch ($t) {
++        ''  { return 'both' }
++        '1' { return 'both' }
++        '2' { return 'chrome' }
++        '3' { return 'firefox' }
++        default {
++            Write-Warn 'Неизвестный выбор — использую Chrome + Firefox.'
++            return 'both'
++        }
++    }
++}
++
++function Read-NewProfilesSelection {
++    $summary = Get-ProfileSummary
++    Write-Host ''
++    if ($summary.AllExisting.Count -gt 0) {
++        Write-Host ('   Уже есть профили: {0}' -f (Format-ProfileList -Numbers $summary.AllExisting)) -ForegroundColor DarkGray
++        Write-Host ('   Следующие свободные: с Qwen-{0}' -f $summary.NextNumber) -ForegroundColor Cyan
++    } else {
++        Write-Host '   Пока нет созданных профилей — нумерация начнётся с Qwen-1.' -ForegroundColor DarkGray
++    }
++    Write-Host ''
++
++    $nums = $null
++    while ($true) {
++        $hintFrom = $summary.NextNumber
++        $hintTo   = $summary.NextNumber + 3
++        $raw = [string](Read-Host ("   Сколько новых сессий создать? (Enter = 2, можно число напр. 4, диапазон напр. {0}-{1}, 0 = назад)" -f $hintFrom, $hintTo))
++        $raw = $raw.Trim()
++        if ($raw -eq '0') { return $null }
++
++        if ($raw -eq '') {
++            $nums = @(Resolve-NewProfileNumbers -Spec '2' -StartNumber $summary.NextNumber)
++            break
++        }
++        try {
++            $nums = @(Resolve-NewProfileNumbers -Spec $raw -StartNumber $summary.NextNumber)
++            break
++        } catch {
++            Write-Warn $_.Exception.Message
++        }
++    }
++
++    $existingSet = @{}
++    foreach ($e in $summary.AllExisting) { $existingSet[$e] = $true }
++    $newNums = @($nums | Where-Object { -not $existingSet.ContainsKey($_) })
++    $oldNums = @($nums | Where-Object { $existingSet.ContainsKey($_) })
++
++    Write-Host ''
++    if ($newNums.Count -gt 0 -and $oldNums.Count -gt 0) {
++        Write-Info ('   Будут открыты: {0} (новые: {1}; уже существующие: {2})' -f (Format-ProfileList -Numbers $nums), (Format-ProfileList -Numbers $newNums), (Format-ProfileList -Numbers $oldNums))
++    } elseif ($newNums.Count -gt 0) {
++        Write-Info ('   Будут созданы и открыты новые профили: {0}' -f (Format-ProfileList -Numbers $nums))
++    } else {
++        Write-Info ('   Будут открыты существующие профили: {0}' -f (Format-ProfileList -Numbers $nums))
++    }
++
++    $target = Read-TargetKind
++    return @{ ProfileNumbers = $nums; Kind = $target }
++}
++
++function Resolve-CliSelection {
++    param(
++        [string]$A1,
++        [string]$A2,
++        [string]$A3
++    )
++
++    $s1 = $A1.Trim()
++    $s2 = $A2.Trim()
++    $s3 = $A3.Trim()
++
++    $target = 'both'
++    if (Test-IsTargetKind -Value $s2.ToLowerInvariant()) { $target = $s2.ToLowerInvariant() }
++    if (Test-IsTargetKind -Value $s3.ToLowerInvariant()) { $target = $s3.ToLowerInvariant() }
++
++    $isNewMode = ($s1.ToLowerInvariant() -eq 'new' -or $s1.ToLowerInvariant() -eq 'next' -or
++                  $s2.ToLowerInvariant() -eq 'new' -or $s2.ToLowerInvariant() -eq 'next')
++    if ($isNewMode) {
++        $summary = Get-ProfileSummary
++        $spec = ''
++        if ($s1.ToLowerInvariant() -eq 'new' -or $s1.ToLowerInvariant() -eq 'next') {
++            if ($s2 -ne '' -and -not (Test-IsTargetKind -Value $s2.ToLowerInvariant())) {
++                $spec = $s2
++            }
++        } else {
++            $spec = $s1
++        }
++        if ($spec -eq '') { $spec = '2' }
++        $nums = @(Resolve-NewProfileNumbers -Spec $spec -StartNumber $summary.NextNumber)
++        return @{ ProfileNumbers = $nums; Kind = $target }
++    }
++
++    if ($s1 -eq '') { return $null }
++
++    if (Test-IsTargetKind -Value $s1.ToLowerInvariant()) {
++        throw "Неизвестный режим запуска: '$s1'. Укажите число (напр. 2), диапазон (напр. 5-8) или 'new'."
++    }
++
++    if ($s1 -match '[-,;.]') {
++        $nums = @(Resolve-NewProfileNumbers -Spec $s1 -StartNumber 1)
++        return @{ ProfileNumbers = $nums; Kind = $target }
++    }
++
++    if ($s1 -match '^\d+$') {
++        $val = [int]$s1
++        if ($val -lt 1 -or $val -gt $MaxSessions) {
++            throw "Количество сессий должно быть от 1 до $MaxSessions (для профилей с большими номерами используйте диапазон, напр. 13-$($MaxSessions + 4), или режим new)."
++        }
++        return @{ ProfileNumbers = @(1..$val); Kind = $target }
++    }
++
++    throw "Не удалось разобрать аргументы: '$s1'. Примеры: QwenSessions.bat 2 | QwenSessions.bat new 2 | QwenSessions.bat 5-8"
++}
++
+ # ----------------------------- основной запуск --------------------------
+ function Invoke-Launch {
+     param(
+-        [int]$SessionCount,
++        [int[]]$ProfileNumbers,
+         [string]$TargetKind
+     )
+ 
+-    if ($SessionCount -lt 1 -or $SessionCount -gt $MaxSessions) {
+-        throw "Количество сессий должно быть от 1 до $MaxSessions."
++    $ProfileNumbers = @($ProfileNumbers | Where-Object { $_ -ge 1 } | Sort-Object -Unique)
++    if ($ProfileNumbers.Count -lt 1 -or $ProfileNumbers.Count -gt $MaxSessions) {
++        throw "Количество сессий за один запуск должно быть от 1 до $MaxSessions."
+     }
+ 
+-    $screens = Get-ScreensInfo
++    $listLabel   = Format-ProfileList -Numbers $ProfileNumbers
++    $screens     = Get-ScreensInfo
+     $primaryArea = $screens.Primary.WorkingArea
+ 
+     Write-Host ''
++    Write-Info ("Профили к запуску: {0}" -f $listLabel)
+     Write-Info ("Монитор 1 (основной): {0}x{1} @ {2},{3}" -f $primaryArea.Width, $primaryArea.Height, $primaryArea.X, $primaryArea.Y)
+     if ($screens.Secondary) {
+         $secArea = $screens.Secondary.WorkingArea
+@@ -1240,10 +1558,13 @@ function Invoke-Launch {
+         }
+ 
+         $chromeSince = (Get-Date).AddSeconds(-2)
+-        Write-Info ("Chrome: запускаю сессий: {0}" -f $SessionCount)
+-        Start-ChromeSessions -N $SessionCount -Exe $chromeLaunch.Exe -Area $primaryArea -ExtensionPath $chromeExt
+-        $chromeTiles = @(Get-Tiles -Area $primaryArea -N $SessionCount -Gap $Gap)
+-        Set-BrowserWindowLayout -ProcessName 'chrome' -PathMarker $ChromeRoot -Expected $SessionCount -Tiles $chromeTiles -Since $chromeSince -Label 'Chrome'
++        Write-Info ("Chrome: запускаю сессий: {0} ({1})" -f $ProfileNumbers.Count, $listLabel)
++        $chromeRes      = Start-ChromeSessions -ProfileNumbers $ProfileNumbers -Exe $chromeLaunch.Exe -Area $primaryArea -ExtensionPath $chromeExt
++        $chromeLaunched = @($chromeRes.Launched)
++        if ($chromeLaunched.Count -gt 0) {
++            $chromeTiles = @(Get-Tiles -Area $primaryArea -N $chromeLaunched.Count -Gap $Gap)
++            Set-BrowserWindowLayout -ProcessName 'chrome' -PathMarker $ChromeRoot -ProfileNumbers $chromeLaunched -Tiles $chromeTiles -Since $chromeSince -Label 'Chrome'
++        }
+     }
+ 
+     if ($TargetKind -eq 'both' -or $TargetKind -eq 'firefox') {
+@@ -1287,12 +1608,13 @@ function Invoke-Launch {
+             }
+         }
+ 
+-        Write-Info ("Firefox: запускаю сессий: {0}" -f $SessionCount)
+-        $ffSince = Start-FirefoxSessions -N $SessionCount -Exe $firefoxLaunchExe
++        Write-Info ("Firefox: запускаю сессий: {0} ({1})" -f $ProfileNumbers.Count, $listLabel)
++        $ffRes      = Start-FirefoxSessions -ProfileNumbers $ProfileNumbers -Exe $firefoxLaunchExe
++        $ffLaunched = @($ffRes.Launched)
+ 
+-        if ($screens.Secondary) {
+-            $ffTiles = @(Get-Tiles -Area $screens.Secondary.WorkingArea -N $SessionCount -Gap $Gap)
+-            Set-BrowserWindowLayout -ProcessName 'firefox' -PathMarker $FirefoxRoot -Expected $SessionCount -Tiles $ffTiles -Since $ffSince -Label 'Firefox'
++        if ($screens.Secondary -and $ffLaunched.Count -gt 0) {
++            $ffTiles = @(Get-Tiles -Area $screens.Secondary.WorkingArea -N $ffLaunched.Count -Gap $Gap)
++            Set-BrowserWindowLayout -ProcessName 'firefox' -PathMarker $FirefoxRoot -ProfileNumbers $ffLaunched -Tiles $ffTiles -Since $ffRes.Since -Label 'Firefox'
+         }
+     }
+ 
+@@ -1317,34 +1639,45 @@ function Read-SessionCount {
+ function Show-MainMenu {
+     while ($true) {
+         Clear-Host
++        $summary = Get-ProfileSummary
++
+         Write-Host ''
+         Write-Host '  =====================================================' -ForegroundColor DarkCyan
+         Write-Host '    QWEN MULTI SESSIONS' -ForegroundColor Cyan
+         Write-Host '    Chrome — монитор 1   |   Firefox — монитор 2' -ForegroundColor DarkCyan
+         Write-Host '  =====================================================' -ForegroundColor DarkCyan
+         Write-Host ''
+-        Write-Host '   1.  2 сессии      Chrome x2  +  Firefox x2'
+-        Write-Host '   2.  4 сессии      Chrome x4  +  Firefox x4'
+-        Write-Host '   3.  Другое количество (Chrome + Firefox)'
++        if ($summary.AllExisting.Count -gt 0) {
++            Write-Host ('   Профили: {0}  (следующий новый: Qwen-{1})' -f (Format-ProfileList -Numbers $summary.AllExisting), $summary.NextNumber) -ForegroundColor DarkGray
++            Write-Host ''
++        }
++        Write-Host '   1.  2 сессии      Chrome x2  +  Firefox x2  (Qwen-1..2)'
++        Write-Host '   2.  4 сессии      Chrome x4  +  Firefox x4  (Qwen-1..4)'
++        Write-Host '   3.  Другое количество (Chrome + Firefox, с Qwen-1)'
+         Write-Host '   4.  Только Chrome'
+         Write-Host '   5.  Только Firefox'
+         Write-Host '   6.  Открыть папку сессий'
+         Write-Host '   7.  Помоги ИИ доделать  (Chrome + Firefox, инспектор блоков)' -ForegroundColor Magenta
++        Write-Host ('   8.  Создать новые сессии далее (с Qwen-{0}, диапазон или список)' -f $summary.NextNumber) -ForegroundColor Green
+         Write-Host '   0.  Выход'
+         Write-Host ''
+         $choice = Read-Host '  Выбор'
+ 
+         switch ($choice) {
+-            '1' { return @{ Sessions = 2; Kind = 'both' } }
+-            '2' { return @{ Sessions = 4; Kind = 'both' } }
+-            '3' { return @{ Sessions = (Read-SessionCount); Kind = 'both' } }
+-            '4' { return @{ Sessions = (Read-SessionCount); Kind = 'chrome' } }
+-            '5' { return @{ Sessions = (Read-SessionCount); Kind = 'firefox' } }
++            '1' { return @{ ProfileNumbers = @(1, 2); Kind = 'both' } }
++            '2' { return @{ ProfileNumbers = @(1, 2, 3, 4); Kind = 'both' } }
++            '3' { return @{ ProfileNumbers = @(1..(Read-SessionCount)); Kind = 'both' } }
++            '4' { return @{ ProfileNumbers = @(1..(Read-SessionCount)); Kind = 'chrome' } }
++            '5' { return @{ ProfileNumbers = @(1..(Read-SessionCount)); Kind = 'firefox' } }
+             '6' {
+                 New-Item -ItemType Directory -Force -Path $RootDir | Out-Null
+                 Start-Process -FilePath 'explorer.exe' -ArgumentList ('"{0}"' -f $RootDir) | Out-Null
+             }
+             '7' { return @{ Mode = 'inspector' } }
++            '8' {
++                $sel = Read-NewProfilesSelection
++                if ($sel) { return $sel }
++            }
+             '0' { return $null }
+             default { }
+         }
+@@ -1355,10 +1688,16 @@ function Show-MainMenu {
+ Initialize-Native
+ 
+ $selection = $null
+-if ($Count -ge 1) {
+-    $selection = @{ Sessions = $Count; Kind = $Target }
+-} else {
+-    $selection = Show-MainMenu
++try {
++    $selection = Resolve-CliSelection -A1 $Arg1 -A2 $Arg2 -A3 $Arg3
++    if (-not $selection) {
++        $selection = Show-MainMenu
++    }
++} catch {
++    Write-Err ''
++    Write-Err ('ОШИБКА: ' + $_.Exception.Message)
++    Write-Err ''
++    exit 1
+ }
+ 
+ if ($selection) {
+@@ -1366,7 +1705,7 @@ if ($selection) {
+         if ($selection.Mode -eq 'inspector') {
+             Invoke-InspectorMode
+         } else {
+-            Invoke-Launch -SessionCount $selection.Sessions -TargetKind $selection.Kind
++            Invoke-Launch -ProfileNumbers $selection.ProfileNumbers -TargetKind $selection.Kind
+         }
+     } catch {
+         Write-Err ''
+diff --git a/QwenSessions/README.md b/QwenSessions/README.md
+index cf8dfec..7dedcff 100644
+--- a/QwenSessions/README.md
++++ b/QwenSessions/README.md
+@@ -2,12 +2,13 @@
+ 
+ Батник для быстрого запуска нескольких независимых сессий:
+ 
+-- **Монитор 1 (основной)** — N сессий **Chrome** с профилями `Qwen-1 … Qwen-N`, каждая открывает https://chat.qwen.ai
++- **Монитор 1 (основной)** — N сессий **Chrome** с профилями `Qwen-1 … Qwen-N` (или любыми новыми `Qwen-5, Qwen-6, …`), каждая открывает https://chat.qwen.ai
+ - **Монитор 2** — N сессий **Firefox** с https://temporary-mail.net (у каждого своя «временная почта»)
+ - В Firefox **автоматически устанавливается Censor Tracker** и **temporary-mail.net открывается через его прокси**
+ - Окна раскладываются по сетке: 2 сессии — слева/справа, 3–4 — сеткой 2×2, больше — 2 колонки
+ - **Сессии сохраняются**: логины, cookies и открытые вкладки не пропадают после перезапуска
+-- **Автопомощник QwenHelper** (подключается сам): проверяет загрузку сайта (не загрузился за 10 секунд — Chrome откроет новую вкладку с тем же сайтом, Firefox перезагрузит вкладку; во время капчи повторы ставятся на паузу), на Qwen сразу жмёт «Зарегистрироваться», на temporary-mail подбирает gmail-адрес кнопкой «Change»
++- **Автопомощник QwenHelper** (подключается сам): активно проверяет реальную готовность страницы (работает и для уже авторизованных сессий Qwen — не открывает лишние вкладки на уже загруженных страницах; если сайт не загрузился за 10 секунд — Chrome откроет новую вкладку с тем же сайтом, Firefox перезагрузит вкладку; во время капчи повторы ставятся на паузу), на гостевом Qwen сразу жмёт «Зарегистрироваться», на temporary-mail подбирает gmail-адрес кнопкой «Change»
++- **Пункт 8 «Создать новые сессии далее»** — продолжает нумерацию после уже созданных профилей (например `Qwen-5, Qwen-6, …`, не трогая старые `Qwen-1..4`), либо позволяет открыть любой диапазон (`5-8`) или список номеров (`5,6,9`)
+ - **Пункт 7 «Помоги ИИ доделать»** — Chrome и Firefox с расширением **BlockSpy**: кликаете по блокам страницы и копируете их HTML/CSS/XPath, чтобы передать ИИ для автоматизации
+ 
+ ## Файлы
+@@ -32,23 +33,38 @@
+ Двойной клик по `QwenSessions.bat` → меню:
+ 
+ ```
+-1. 2 сессии      Chrome x2 + Firefox x2
+-2. 4 сессии      Chrome x4 + Firefox x4
+-3. Другое количество
++1. 2 сессии      Chrome x2 + Firefox x2  (Qwen-1..2)
++2. 4 сессии      Chrome x4 + Firefox x4  (Qwen-1..4)
++3. Другое количество (Chrome + Firefox, с Qwen-1)
+ 4. Только Chrome
+ 5. Только Firefox
+ 6. Открыть папку сессий
+ 7. Помоги ИИ доделать  (Chrome + Firefox, инспектор блоков)
++8. Создать новые сессии далее (с Qwen-N+1, диапазон или список)
+ 0. Выход
+ ```
+ 
++### Пункт 8 — новые сессии (`Qwen-5, 6, …`) и диапазоны
++
++Если `Qwen-1..4` уже созданы и авторизованы, пункт **8** покажет существующие профили и предложит:
++- нажать **Enter** (создаст следующие 2 новых профиля, например `Qwen-5, Qwen-6`) или ввести число (например `4` → `Qwen-5..Qwen-8`);
++- либо ввести конкретный диапазон (`5-8`, `5..8`) или список номеров через запятую (`5,6,9`);
++- затем выбрать браузеры: **Chrome + Firefox** (Enter), **только Chrome** или **только Firefox**.
++
++Номера профилей не ограничены 12 (`Qwen-13`, `Qwen-20` и далее работают так же); ограничение `$MaxSessions = 12` задаёт только максимум окон за один запуск.
++
+ Или сразу из командной строки:
+ 
+ ```bat
+-QwenSessions.bat 2          :: Chrome x2 + Firefox x2
+-QwenSessions.bat 4          :: Chrome x4 + Firefox x4
+-QwenSessions.bat 3 chrome   :: только Chrome
+-QwenSessions.bat 2 firefox  :: только Firefox
++QwenSessions.bat 2              :: Chrome x2 + Firefox x2 (Qwen-1..2)
++QwenSessions.bat 4              :: Chrome x4 + Firefox x4 (Qwen-1..4)
++QwenSessions.bat 3 chrome       :: только Chrome (Qwen-1..3)
++QwenSessions.bat 2 firefox      :: только Firefox (Qwen-1..2)
++QwenSessions.bat new            :: 2 новых профиля после существующих (напр. Qwen-5, 6)
++QwenSessions.bat new 4          :: 4 новых профиля после существующих (напр. Qwen-5..8)
++QwenSessions.bat 2 new chrome   :: 2 новых профиля только Chrome
++QwenSessions.bat 5-8            :: открыть/создать Qwen-5..Qwen-8 (Chrome + Firefox)
++QwenSessions.bat 5,6,9 firefox  :: открыть/создать Qwen-5, Qwen-6, Qwen-9 в Firefox
+ ```
+ 
+ ## Censor Tracker: автоустановка и прокси
+@@ -92,12 +108,18 @@ $ProxyDomains = @('temporary-mail.net')
+ (Chrome — через `--load-extension`, Firefox — через AutoConfig приватной копии).
+ Работает только на `chat.qwen.ai` и `temporary-mail.net`:
+ 
+-- **Проверка загрузки (10 секунд) и защита капчи.** Когда вкладка с сайтом начинает открываться,
+-  расширение ждёт сигнал готовности от страницы. Если за 10 секунд сайт не
+-  загрузился (ошибка прокси, пустая страница и т. п.; если вкладка всё ещё
+-  грузится — даётся ещё +5 секунд):
++- **Проверка загрузки (10 секунд), активный опрос и защита капчи.** Когда вкладка
++  с сайтом начинает открываться, расширение ждёт подтверждённый сигнал готовности
++  (`qh-ready` с `ack`), а перед любым повтором **активно опрашивает вкладку (`qh-ping`)**,
++  чтобы убедиться, что страница не загрузилась реально (одинаково работает и для
++  уже авторизованных сессий Qwen, где нет кнопки регистрации, и для гостевых).
++  Если страница всё ещё дорисовывается (SPA) или грузится — даётся дополнительное
++  время; а перед открытием новой вкладки Qwen расширение дополнительно проверяет,
++  нет ли уже загруженной вкладки `chat.qwen.ai` в этом же окне.
++  Повтор срабатывает только если страница действительно не загрузилась (ошибка
++  браузера/прокси, пустой экран, 502/503/504):
+   - **Chrome (Qwen)** — открывается **новая вкладка с чистым адресом `https://chat.qwen.ai/`**
+-    (не больше 3 новых вкладок подряд; старая вкладка остаётся);
++    (не больше 3 новых вкладок подряд на окно; старая вкладка остаётся);
+   - **Firefox (temporary-mail)** — вкладка **перезагружается** (до 5 раз,
+     паузы 10 → 12 → 15 → 20 → 25 секунд; после успешной загрузки счётчик сбрасывается).
+   - **Пауза на время капчи и ввода:** если на странице обнаружена капча /
+@@ -105,11 +127,12 @@ $ProxyDomains = @('temporary-mail.net')
+     hCaptcha и др.) или пользователь активно взаимодействует со страницей,
+     автоперезагрузки и открытие новых вкладок ставятся на паузу — капчу можно
+     спокойно пройти.
+-- **Qwen — кнопка «Зарегистрироваться».** При каждом открытии chat.qwen.ai
+-  расширение ждёт инициализации интерфейса (~1.2 сек) и нажимает кнопку
+-  «Зарегистрироваться» в шапке (`button.header-right-auth-button`), не мешая,
+-  если открыта капча, модальное окно или поле ввода. Если SPA не перешла на
+-  страницу регистрации — повторит клик через 5 секунд (до 3 повторов).
++- **Qwen — кнопка «Зарегистрироваться» (только для гостевых сессий).** При открытии
++  главной chat.qwen.ai, если вход ещё не выполнен, расширение ждёт инициализации
++  интерфейса (~1.2 сек) и нажимает кнопку «Зарегистрироваться» в шапке
++  (`button.header-right-auth-button`), не мешая, если открыта капча, модальное
++  окно или поле ввода. Если сессия уже авторизована — кнопка не ищется, страница
++  сразу считается загруженной, а тяжёлый наблюдатель DOM отключается.
+ - **temporary-mail — выбор gmail.** В окне «Your Temp Email is Ready» расширение
+   ждёт до 10 секунд (и ждёт завершения капчи, если она показана), затем жмёт
+   **Change** (`#modalChange`), пока в поле `#selectedEmail` не появится адрес

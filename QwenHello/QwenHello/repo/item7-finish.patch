@@ -1,0 +1,706 @@
+From 0213cf2efbe173cdf277c33b54ce4bac591ffaf0 Mon Sep 17 00:00:00 2001
+From: Qwen Assistant <assistant@local>
+Date: Mon, 28 Dec 2026 11:44:01 +0000
+Subject: [PATCH] =?UTF-8?q?=D0=9F=D1=83=D0=BD=D0=BA=D1=82=207:=20=D0=B4?=
+ =?UTF-8?q?=D0=BE=D0=B4=D0=B5=D0=BB=D0=B0=D0=BD=20=D1=80=D0=B5=D0=B6=D0=B8?=
+ =?UTF-8?q?=D0=BC=20=C2=AB=D0=9F=D0=BE=D0=BC=D0=BE=D0=B3=D0=B8=20=D0=98?=
+ =?UTF-8?q?=D0=98=20=D0=B4=D0=BE=D0=B4=D0=B5=D0=BB=D0=B0=D1=82=D1=8C=C2=BB?=
+ =?UTF-8?q?=20(BlockSpy)?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ QwenSessions/BlockSpy/content.js    | 124 +++++++++++++---
+ QwenSessions/BlockSpy/help.html     |   5 +-
+ QwenSessions/BlockSpy/manifest.json |   3 +-
+ QwenSessions/BlockSpy/popup.js      |  30 +++-
+ QwenSessions/QwenSessions.ps1       | 213 +++++++++++++++++++++++++---
+ QwenSessions/README.md              |  11 +-
+ 6 files changed, 341 insertions(+), 45 deletions(-)
+
+diff --git a/QwenSessions/BlockSpy/content.js b/QwenSessions/BlockSpy/content.js
+index 2848d9d..be84dcd 100644
+--- a/QwenSessions/BlockSpy/content.js
++++ b/QwenSessions/BlockSpy/content.js
+@@ -13,11 +13,17 @@
+   var hintEl = null;
+   var hlEl = null;
+   var tipEl = null;
++  var flashEl = null;
++  var flashTimer = null;
+   var pauseBtn = null;
+   var toastTimer = null;
+   var hoverEl = null;
+   var pendingMove = null;
+   var moveScheduled = false;
++  var pickDepth = 0;
++  var lastDeepest = null;
++  var lastX = -1;
++  var lastY = -1;
+ 
+   var CSS = [
+     '* { box-sizing: border-box; }',
+@@ -51,7 +57,8 @@
+     '.mini:hover { background: #332d49; color: #fff; }',
+     '.code { margin: 0; padding: 8px 9px; border-top: 1px solid #2c2840; background: #0f0d16; color: #c7c1e0; font: 11px/1.45 Consolas, monospace; white-space: pre-wrap; word-break: break-word; max-height: 170px; overflow: auto; }',
+     '.hl { position: fixed; display: none; border: 2px solid #8b70ff; background: rgba(122, 92, 255, 0.12); border-radius: 4px; pointer-events: none; box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.35); }',
+-    '.tip { position: fixed; display: none; max-width: 70vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; background: #17151f; color: #e7e2f8; border: 1px solid #4a4169; border-radius: 6px; padding: 3px 7px; font: 11px/1.3 Consolas, monospace; pointer-events: none; box-shadow: 0 4px 14px rgba(0, 0, 0, 0.4); }'
++    '.tip { position: fixed; display: none; max-width: 70vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; background: #17151f; color: #e7e2f8; border: 1px solid #4a4169; border-radius: 6px; padding: 3px 7px; font: 11px/1.3 Consolas, monospace; pointer-events: none; box-shadow: 0 4px 14px rgba(0, 0, 0, 0.4); }',
++    '.flash { position: fixed; display: none; border: 3px solid #46d17f; background: rgba(70, 209, 127, 0.12); border-radius: 4px; pointer-events: none; box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.35); }'
+   ].join('\n');
+ 
+   function ensureUI() {
+@@ -89,9 +96,13 @@
+     tipEl = document.createElement('div');
+     tipEl.className = 'tip';
+ 
++    flashEl = document.createElement('div');
++    flashEl.className = 'flash';
++
+     shadow.appendChild(panel);
+     shadow.appendChild(hlEl);
+     shadow.appendChild(tipEl);
++    shadow.appendChild(flashEl);
+     document.documentElement.appendChild(host);
+ 
+     listEl = shadow.getElementById('list');
+@@ -138,7 +149,7 @@
+   function defaultHint() {
+     if (!state.active) { return 'BlockSpy выключен.'; }
+     return state.capture
+-      ? 'Наведите курсор на блок и кликните по нему. Esc — пауза.'
++      ? 'Наведите курсор на блок и кликните по нему. ↑ — взять родителя, Esc — пауза.'
+       : 'Выбор на паузе. Нажмите ▶, чтобы продолжить.';
+   }
+ 
+@@ -176,6 +187,8 @@
+   function setCapture(on) {
+     if (!state.active && on) { state.active = true; }
+     state.capture = !!on;
++    pickDepth = 0;
++    lastDeepest = null;
+     if (pauseBtn) { pauseBtn.textContent = state.capture ? '⏸' : '▶'; }
+     if (hintEl) {
+       hintEl.className = 'hint';
+@@ -201,6 +214,8 @@
+ 
+   function onPointerMove(ev) {
+     if (!state.capture) { return; }
++    lastX = ev.clientX;
++    lastY = ev.clientY;
+     pendingMove = ev;
+     if (moveScheduled) { return; }
+     moveScheduled = true;
+@@ -213,8 +228,36 @@
+     });
+   }
+ 
++  function climb(el, steps) {
++    var node = el;
++    for (var i = 0; i < steps && node && node.parentElement; i++) {
++      node = node.parentElement;
++    }
++    return node;
++  }
++
++  function deepestAtPoint(x, y) {
++    if (x < 0 || y < 0) { return null; }
++    var el = null;
++    try { el = document.elementFromPoint(x, y); } catch (e) { el = null; }
++    if (!el) { return null; }
++    if (host && (el === host || (host.contains && host.contains(el)))) { return null; }
++    try { if (el.getRootNode && el.getRootNode() !== document) { return null; } } catch (e) { return null; }
++    return el;
++  }
++
+   function handleMove(ev) {
+-    var el = pickElement(ev);
++    var deepest = pickElement(ev);
++    if (deepest !== lastDeepest) {
++      lastDeepest = deepest;
++      pickDepth = 0;
++    }
++    if (!deepest || deepest === document.documentElement) {
++      hoverEl = null;
++      hideHighlight();
++      return;
++    }
++    var el = climb(deepest, pickDepth);
+     if (!el || el === document.documentElement) {
+       hideHighlight();
+       return;
+@@ -223,6 +266,22 @@
+     drawHighlight(el, ev);
+   }
+ 
++  // ↑ или ← — подняться к родителю блока, ↓ или → — вернуться к элементу под курсором
++  function changeDepth(delta) {
++    if (!state.capture) { return; }
++    var deepest = deepestAtPoint(lastX, lastY);
++    if (!deepest) { deepest = lastDeepest; }
++    if (!deepest || deepest === document.documentElement) { return; }
++    var next = pickDepth + delta;
++    if (next < 0) { next = 0; }
++    var el = climb(deepest, next);
++    if (!el || el === document.documentElement) { return; }
++    pickDepth = next;
++    lastDeepest = deepest;
++    hoverEl = el;
++    drawHighlight(el, { clientX: lastX, clientY: lastY });
++  }
++
+   function drawHighlight(el, ev) {
+     if (!hlEl) { return; }
+     var r = el.getBoundingClientRect();
+@@ -234,7 +293,7 @@
+     hlEl.style.height = Math.round(r.height) + 'px';
+ 
+     tipEl.style.display = 'block';
+-    tipEl.textContent = labelOf(el) + '  ' + Math.round(r.width) + '×' + Math.round(r.height);
++    tipEl.textContent = labelOf(el) + '  ' + Math.round(r.width) + '×' + Math.round(r.height) + (pickDepth > 0 ? '  (родитель +' + pickDepth + ')' : '');
+     var x = ev.clientX + 14;
+     var y = ev.clientY + 16;
+     if (x + 260 > window.innerWidth) { x = Math.max(4, ev.clientX - 260); }
+@@ -262,8 +321,10 @@
+   function onPointerDown(ev) {
+     if (!state.capture) { return; }
+     if (ev.button !== 0) { return; }
+-    var el = pickElement(ev);
+-    if (!el) { return; }
++    var deepest = pickElement(ev);
++    if (!deepest) { return; }
++    var el = climb(deepest, pickDepth);
++    if (!el || el === document.documentElement) { return; }
+     ev.preventDefault();
+     ev.stopPropagation();
+     if (ev.stopImmediatePropagation) { ev.stopImmediatePropagation(); }
+@@ -279,15 +340,19 @@
+   }
+ 
+   function flash(el) {
++    // подсветка рисуется в нашей shadow-панели, а не в стилях страницы,
++    // чтобы не портить HTML блока, который копируется следом
++    if (!flashEl) { return; }
+     try {
+-      var prev = el.style.outline;
+-      var prevOffset = el.style.outlineOffset;
+-      el.style.outline = '3px solid #46d17f';
+-      el.style.outlineOffset = '2px';
+-      setTimeout(function () {
+-        el.style.outline = prev;
+-        el.style.outlineOffset = prevOffset;
+-      }, 450);
++      var r = el.getBoundingClientRect();
++      if (r.width < 1 || r.height < 1) { return; }
++      flashEl.style.left = Math.round(r.left) + 'px';
++      flashEl.style.top = Math.round(r.top) + 'px';
++      flashEl.style.width = Math.round(r.width) + 'px';
++      flashEl.style.height = Math.round(r.height) + 'px';
++      flashEl.style.display = 'block';
++      if (flashTimer) { clearTimeout(flashTimer); }
++      flashTimer = setTimeout(function () { flashEl.style.display = 'none'; }, 450);
+     } catch (e) { /* ignore */ }
+   }
+ 
+@@ -401,10 +466,11 @@
+     return lines.join('\n');
+   }
+ 
+-  function copyText(text, okMessage) {
++  function copyText(text, okMessage, cb) {
+     function done(ok) {
+       if (ok) { toast(okMessage || 'Скопировано', 'ok'); }
+       else { toast('Не удалось скопировать — попробуйте ещё раз', 'err'); }
++      if (cb) { try { cb(ok); } catch (e) { /* ignore */ } }
+     }
+     if (navigator.clipboard && navigator.clipboard.writeText) {
+       navigator.clipboard.writeText(text).then(function () { done(true); }, function () { done(fallbackCopy(text)); });
+@@ -513,6 +579,22 @@
+   document.addEventListener('mousedown', blockEvent, true);
+   document.addEventListener('click', blockEvent, true);
+   document.addEventListener('keydown', function (ev) {
++    if (state.active && state.capture) {
++      if (ev.key === 'ArrowUp' || ev.key === 'ArrowLeft') {
++        changeDepth(1);
++        ev.preventDefault();
++        ev.stopPropagation();
++        if (ev.stopImmediatePropagation) { ev.stopImmediatePropagation(); }
++        return;
++      }
++      if (ev.key === 'ArrowDown' || ev.key === 'ArrowRight') {
++        changeDepth(-1);
++        ev.preventDefault();
++        ev.stopPropagation();
++        if (ev.stopImmediatePropagation) { ev.stopImmediatePropagation(); }
++        return;
++      }
++    }
+     if (ev.key !== 'Escape' || !state.active) { return; }
+     if (state.capture) { setCapture(false); }
+     else { deactivate(); }
+@@ -531,12 +613,20 @@
+     } else if (msg.cmd === 'toggle') {
+       if (state.active) { deactivate(); } else { activate(); }
+       sendResponse(publicState());
++    } else if (msg.cmd === 'getReport') {
++      if (!state.blocks.length) {
++        sendResponse({ ok: false, count: 0, text: '' });
++      } else {
++        sendResponse({ ok: true, count: state.blocks.length, text: buildReport() });
++      }
+     } else if (msg.cmd === 'copyAll') {
+       if (!state.blocks.length) {
+         sendResponse({ ok: false, count: 0, error: 'empty' });
+       } else {
+-        copyText(buildReport(), 'Скопировано блоков: ' + state.blocks.length);
+-        sendResponse({ ok: true, count: state.blocks.length });
++        copyText(buildReport(), 'Скопировано блоков: ' + state.blocks.length, function (ok) {
++          sendResponse({ ok: ok, count: state.blocks.length, error: ok ? '' : 'copy' });
++        });
++        return true;   // ответ отправим из колбэка
+       }
+     } else if (msg.cmd === 'clear') {
+       state.blocks = [];
+diff --git a/QwenSessions/BlockSpy/help.html b/QwenSessions/BlockSpy/help.html
+index 087b9d4..87b26fd 100644
+--- a/QwenSessions/BlockSpy/help.html
++++ b/QwenSessions/BlockSpy/help.html
+@@ -55,13 +55,14 @@
+     <li>Нажмите на иконку 🧩 <b>BlockSpy</b> на панели браузера.</li>
+     <li>Нажмите <b>«Включить выбор блоков»</b>.</li>
+     <li>Наведите курсор на нужный блок и кликните по нему. Так можно собрать несколько блоков.</li>
++    <li>Если нужен не мелкий элемент, а весь блок целиком — нажмите <b>↑</b> (родитель) или <b>↓</b> (обратно) и кликните.</li>
+     <li>Нажмите <b>«Копировать всё»</b> — в буфере окажется текст с HTML, CSS-селекторами и XPath всех блоков.</li>
+     <li>Вставьте этот текст в чат с ИИ и опишите, что нужно автоматизировать.</li>
+   </ol>
+ 
+   <div class="note">
+-    Esc — пауза выбора. Повторное нажатие Esc закрывает панель. Кнопка 📋 рядом с каждым блоком копирует его HTML,
+-    кнопка CSS — селектор.
++    Esc — пауза выбора. Повторное нажатие Esc закрывает панель. Стрелки ↑ / ↓ (или ← / →) — подняться к родителю
++    блока и вернуться обратно. Кнопка 📋 рядом с каждым блоком копирует его HTML, кнопка CSS — селектор.
+   </div>
+ </div>
+ <script>
+diff --git a/QwenSessions/BlockSpy/manifest.json b/QwenSessions/BlockSpy/manifest.json
+index 9426892..be7b855 100644
+--- a/QwenSessions/BlockSpy/manifest.json
++++ b/QwenSessions/BlockSpy/manifest.json
+@@ -2,7 +2,7 @@
+   "manifest_version": 3,
+   "name": "BlockSpy — инспектор блоков",
+   "short_name": "BlockSpy",
+-  "version": "1.0.0",
++  "version": "1.1.0",
+   "description": "Выделяйте блоки на странице и копируйте их код (HTML, CSS-селектор, XPath), чтобы передать ИИ для автоматизации.",
+   "icons": {
+     "16": "icons/icon16.png",
+@@ -10,6 +10,7 @@
+     "48": "icons/icon48.png",
+     "128": "icons/icon128.png"
+   },
++  "permissions": ["clipboardWrite"],
+   "action": {
+     "default_title": "BlockSpy — инспектор блоков",
+     "default_popup": "popup.html",
+diff --git a/QwenSessions/BlockSpy/popup.js b/QwenSessions/BlockSpy/popup.js
+index 45ecbe9..f060a4e 100644
+--- a/QwenSessions/BlockSpy/popup.js
++++ b/QwenSessions/BlockSpy/popup.js
+@@ -77,11 +77,33 @@
+     });
+   });
+ 
++  function copyFromPopup(text, count) {
++    function done(ok) {
++      if (ok) {
++        setStatus('Скопировано блоков: ' + count + '. Вставьте в чат с ИИ.');
++        return;
++      }
++      // последний шанс — пусть скопирует сама страница (панель BlockSpy на странице)
++      send({ cmd: 'copyAll' }, function (resp, err) {
++        if (err || !resp || !resp.ok) {
++          setStatus('Не удалось скопировать. Откройте панель BlockSpy на странице и нажмите 📋.', true);
++          return;
++        }
++        setStatus('Скопировано блоков: ' + count + '. Вставьте в чат с ИИ.');
++      });
++    }
++    if (navigator.clipboard && navigator.clipboard.writeText) {
++      navigator.clipboard.writeText(text).then(function () { done(true); }, function () { done(false); });
++    } else {
++      done(false);
++    }
++  }
++
+   copyBtn.addEventListener('click', function () {
+-    send({ cmd: 'copyAll' }, function (resp, err) {
+-      if (err || !resp) { setStatus('Не удалось скопировать.', true); return; }
+-      if (!resp.ok) { setStatus('Список блоков пуст.', true); return; }
+-      setStatus('Скопировано блоков: ' + resp.count + '. Вставьте в чат с ИИ.');
++    send({ cmd: 'getReport' }, function (resp, err) {
++      if (err || !resp) { setStatus('Не удалось получить список блоков.', true); return; }
++      if (!resp.ok || !resp.text) { setStatus('Список блоков пуст.', true); return; }
++      copyFromPopup(resp.text, resp.count);
+     });
+   });
+ 
+diff --git a/QwenSessions/QwenSessions.ps1 b/QwenSessions/QwenSessions.ps1
+index 78a36ee..aa959c1 100644
+--- a/QwenSessions/QwenSessions.ps1
++++ b/QwenSessions/QwenSessions.ps1
+@@ -323,13 +323,63 @@ function Initialize-ChromeProfile {
+     return [pscustomobject]@{ Path = $profilePath; IsNew = $isNew }
+ }
+ 
++# Профиль _AI-Inspector для пункта 7: имя профиля + восстановление вкладок
++function Initialize-ChromeInspectorProfile {
++    param([string]$ProfilePath)
++
++    $defaultDir = Join-Path $ProfilePath 'Default'
++    $prefsPath  = Join-Path $defaultDir 'Preferences'
++    $isNew      = -not (Test-Path -LiteralPath $prefsPath)
++
++    New-Item -ItemType Directory -Force -Path $defaultDir | Out-Null
++
++    if ($isNew) {
++        $prefs = [ordered]@{
++            profile = [ordered]@{ name = 'AI-Inspector' }
++            session = [ordered]@{ restore_on_startup = 1 }
++        }
++        $json = $prefs | ConvertTo-Json -Depth 5
++        [System.IO.File]::WriteAllText($prefsPath, $json, (New-Object System.Text.UTF8Encoding($false)))
++    } else {
++        Set-ChromeRestorePref -PrefsPath $prefsPath
++    }
++    return [pscustomobject]@{ Path = $ProfilePath; IsNew = $isNew }
++}
++
++# BlockSpy уже загружен в профиль вручную («Загрузить распакованное»)?
++function Test-ChromeBlockSpyInstalled {
++    param(
++        [string]$ProfilePath,
++        [string]$ExtensionPath
++    )
++
++    $prefsPath = Join-Path (Join-Path $ProfilePath 'Default') 'Preferences'
++    if (-not (Test-Path -LiteralPath $prefsPath)) { return $false }
++
++    try {
++        $obj = Get-Content -LiteralPath $prefsPath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
++        if (-not $obj.PSObject.Properties['extensions']) { return $false }
++        $settings = $obj.extensions.settings
++        if (-not $settings) { return $false }
++        $want = $ExtensionPath.TrimEnd('\')
++        foreach ($prop in $settings.PSObject.Properties) {
++            $s = $prop.Value
++            if (-not $s) { continue }
++            $path = $s.path
++            if ($path -and ([string]$path).TrimEnd('\').Equals($want, [System.StringComparison]::OrdinalIgnoreCase)) { return $true }
++            if ($s.manifest -and $s.manifest.name) {
++                if (([string]$s.manifest.name).IndexOf('BlockSpy', [System.StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true }
++            }
++        }
++    } catch { }
++    return $false
++}
++
+ # --------------------------- профили Firefox ---------------------------
+-function Initialize-FirefoxProfile {
+-    param([int]$Index)
++function Set-FirefoxProfileFiles {
++    param([string]$ProfilePath)
+ 
+-    $profilePath = Join-Path $FirefoxRoot ("Qwen-{0}" -f $Index)
+-    $isNew       = -not (Test-Path -LiteralPath (Join-Path $profilePath 'prefs.js'))
+-    New-Item -ItemType Directory -Force -Path $profilePath | Out-Null
++    New-Item -ItemType Directory -Force -Path $ProfilePath | Out-Null
+ 
+     # user.js применяется при каждом старте профиля — всегда перезаписываем
+     $homeLine = 'user_pref("browser.startup.homepage", "' + $FirefoxUrl + '");'
+@@ -347,11 +397,11 @@ function Initialize-FirefoxProfile {
+         'user_pref("extensions.webextensions.ExtensionStorageIDB.enabled", false);',
+         $homeLine
+     )
+-    [System.IO.File]::WriteAllLines((Join-Path $profilePath 'user.js'), [string[]]$lines, (New-Object System.Text.UTF8Encoding($false)))
++    [System.IO.File]::WriteAllLines((Join-Path $ProfilePath 'user.js'), [string[]]$lines, (New-Object System.Text.UTF8Encoding($false)))
+ 
+     # Предустановленные настройки Censor Tracker: согласие + прокси для $ProxyDomains
+     if ($CensorTrackerEnabled) {
+-        $extDataDir  = Join-Path $profilePath ('browser-extension-data\' + $CensorTrackerId)
++        $extDataDir  = Join-Path $ProfilePath ('browser-extension-data\' + $CensorTrackerId)
+         $storageFile = Join-Path $extDataDir 'storage.js'
+         if (-not (Test-Path -LiteralPath $storageFile)) {
+             New-Item -ItemType Directory -Force -Path $extDataDir | Out-Null
+@@ -372,10 +422,26 @@ function Initialize-FirefoxProfile {
+             [System.IO.File]::WriteAllText($storageFile, $json, (New-Object System.Text.UTF8Encoding($false)))
+         }
+     }
++}
++
++function Initialize-FirefoxProfile {
++    param([int]$Index)
+ 
++    $profilePath = Join-Path $FirefoxRoot ("Qwen-{0}" -f $Index)
++    $isNew       = -not (Test-Path -LiteralPath (Join-Path $profilePath 'prefs.js'))
++    Set-FirefoxProfileFiles -ProfilePath $profilePath
+     return [pscustomobject]@{ Path = $profilePath; IsNew = $isNew }
+ }
+ 
++# Профиль _AI-Inspector для пункта 7: те же user.js и предустановки Censor Tracker
++function Initialize-FirefoxInspectorProfile {
++    param([string]$ProfilePath)
++
++    $isNew = -not (Test-Path -LiteralPath (Join-Path $ProfilePath 'prefs.js'))
++    Set-FirefoxProfileFiles -ProfilePath $ProfilePath
++    return [pscustomobject]@{ Path = $ProfilePath; IsNew = $isNew }
++}
++
+ # ------------------- BlockSpy: инспектор блоков для ИИ ------------------
+ function Get-ExeMajorVersion {
+     param([string]$Path)
+@@ -608,6 +674,24 @@ function Invoke-InspectorMode {
+     $extDir = Sync-BlockSpy
+     Write-Host ("   BlockSpy: {0}" -f $extDir) -ForegroundColor DarkGray
+ 
++    # Куда ставить окна: Chrome — монитор 1, Firefox — монитор 2;
++    # если монитор один — делим его пополам (Chrome слева, Firefox справа).
++    $screens     = Get-ScreensInfo
++    $primaryArea = $screens.Primary.WorkingArea
++    $chromeRect  = $null
++    $ffRect      = $null
++    if ($screens.Secondary) {
++        $chromeRect = $primaryArea
++        $ffRect     = $screens.Secondary.WorkingArea
++    } else {
++        $half = [int][Math]::Floor(($primaryArea.Width - 3 * $Gap) / 2)
++        $h    = $primaryArea.Height - 2 * $Gap
++        if ($half -gt 0 -and $h -gt 0) {
++            $chromeRect = [System.Drawing.Rectangle]::new($primaryArea.X + $Gap, $primaryArea.Y + $Gap, $half, $h)
++            $ffRect     = [System.Drawing.Rectangle]::new($primaryArea.X + 2 * $Gap + $half, $primaryArea.Y + $Gap, $primaryArea.Width - $half - 3 * $Gap, $h)
++        }
++    }
++
+     # ------------------------------ Chrome ------------------------------
+     $chromeExe   = Find-BrowserPath -Kind 'chrome'
+     $chromeMajor = 0
+@@ -616,22 +700,35 @@ function Invoke-InspectorMode {
+     $chrome = Resolve-ChromeForInspector -InstalledChrome $chromeExe -Major $chromeMajor
+ 
+     $chromeProfile = Join-Path $ChromeRoot '_AI-Inspector'
+-    New-Item -ItemType Directory -Force -Path $chromeProfile | Out-Null
++    Initialize-ChromeInspectorProfile -ProfilePath $chromeProfile | Out-Null
+ 
+     if ($chrome) {
+         $argList = @(
+             "--user-data-dir=`"$chromeProfile`"",
+             '--no-first-run',
+-            '--no-default-browser-check',
+-            '--start-maximized',
+-            "--load-extension=`"$extDir`""
++            '--no-default-browser-check'
+         )
++        if ($chromeRect) {
++            $argList += ("--window-position={0},{1}" -f $chromeRect.X, $chromeRect.Y)
++            $argList += ("--window-size={0},{1}" -f $chromeRect.Width, $chromeRect.Height)
++        } else {
++            $argList += '--start-maximized'
++        }
++
++        $chromeSince = (Get-Date).AddSeconds(-2)
+ 
+         if ($chrome.AutoLoad) {
++            $argList += "--load-extension=`"$extDir`""
+             $argList += '--new-window'
+             $argList += $ChromeUrl
+             Start-Process -FilePath $chrome.Exe -ArgumentList $argList | Out-Null
+             Write-Ok ("   Chrome: окно с BlockSpy открыто ({0})." -f $chrome.Label)
++        } elseif (Test-ChromeBlockSpyInstalled -ProfilePath $chromeProfile -ExtensionPath $extDir) {
++            # расширение уже загружено вручную в этот профиль — просто открываем сайт
++            $argList += '--new-window'
++            $argList += $ChromeUrl
++            Start-Process -FilePath $chrome.Exe -ArgumentList $argList | Out-Null
++            Write-Ok '   Chrome: BlockSpy уже подключён в профиле AI-Inspector — окно открыто.'
+         } else {
+             $helpPath = Join-Path $extDir 'help.html'
+             try { $helpUrl = ([System.Uri]::new($helpPath)).AbsoluteUri } catch { $helpUrl = $helpPath }
+@@ -641,6 +738,10 @@ function Invoke-InspectorMode {
+             Write-Warn '   Chrome: расширение не удалось подключить автоматически.'
+             Write-Warn '   Открыл инструкцию: включите режим разработчика и загрузите папку BlockSpy (один раз).'
+         }
++
++        if ($chromeRect) {
++            Set-WindowForProfile -ProcessName 'chrome' -ProfilePath $chromeProfile -Rect $chromeRect -Since $chromeSince -Label 'Chrome (инспектор)'
++        }
+     } else {
+         Write-Warn '   Chrome: не найден, и Chrome for Testing скачать не удалось.'
+     }
+@@ -651,13 +752,28 @@ function Invoke-InspectorMode {
+         Write-Warn '   Firefox: не найден. Chrome-часть работает без него.'
+     } else {
+         $firefoxLaunchExe = $firefoxExe
+-        $runtimeExe = $null
+-        try { $runtimeExe = Ensure-FirefoxRuntime -SourceExe $firefoxExe } catch { }
++        $runtimeExe       = $null
++
++        try {
++            if ($CensorTrackerEnabled) {
++                # приватная копия FirefoxRuntime + политика Censor Tracker (как в обычных сессиях)
++                $runtimeExe = Initialize-FirefoxRuntime -SourceExe $firefoxExe
++            } else {
++                $runtimeExe = Ensure-FirefoxRuntime -SourceExe $firefoxExe
++            }
++        } catch {
++            Write-Warn ('   Firefox: не удалось подготовить приватную копию — ' + $_.Exception.Message)
++            $runtimeExe = $null
++        }
++        if ($runtimeExe -and ($runtimeExe -eq $firefoxExe)) { $runtimeExe = $null }   # копия не удалась
+ 
+         if ($runtimeExe) {
++            $firefoxLaunchExe = $runtimeExe
++            if ($CensorTrackerEnabled) {
++                Write-Ok '   Firefox: Censor Tracker и прокси для temporary-mail.net включены (как в обычных сессиях).'
++            }
+             try {
+                 Initialize-BlockSpyAutoConfig -RuntimeDir (Split-Path -Parent $runtimeExe) -ExtensionPath $extDir
+-                $firefoxLaunchExe = $runtimeExe
+                 Write-Ok '   Firefox: BlockSpy подключится автоматически при старте.'
+             } catch {
+                 Write-Warn ('   Firefox: не удалось настроить автозагрузку BlockSpy — ' + $_.Exception.Message)
+@@ -666,10 +782,16 @@ function Invoke-InspectorMode {
+             Write-Warn '   Firefox: приватная копия недоступна, расширение придётся загрузить вручную (about:debugging).'
+         }
+ 
+-        $ffProfile = Join-Path $FirefoxRoot '_AI-Inspector'
+-        New-Item -ItemType Directory -Force -Path $ffProfile | Out-Null
+-        Start-Process -FilePath $firefoxLaunchExe -ArgumentList @('-no-remote', '-profile', "`"$ffProfile`"", $FirefoxUrl) | Out-Null
++        # профиль _AI-Inspector: те же user.js и предустановки Censor Tracker, что у обычных сессий
++        $ffInfo  = Initialize-FirefoxInspectorProfile -ProfilePath (Join-Path $FirefoxRoot '_AI-Inspector')
++        $ffSince = (Get-Date).AddSeconds(-2)
++        $ffArgs  = @('-no-remote', '-profile', "`"$($ffInfo.Path)`"")
++        if ($ffInfo.IsNew) { $ffArgs += $FirefoxUrl }
++        Start-Process -FilePath $firefoxLaunchExe -ArgumentList $ffArgs | Out-Null
+         Write-Ok '   Firefox: окно открыто.'
++        if ($ffRect) {
++            Set-WindowForProfile -ProcessName 'firefox' -ProfilePath $ffInfo.Path -Rect $ffRect -Since $ffSince -Label 'Firefox (инспектор)'
++        }
+     }
+ 
+     Write-Host ''
+@@ -680,6 +802,8 @@ function Invoke-InspectorMode {
+     Write-Host '   2. «Включить выбор блоков» → кликните по нужным блокам страницы.'
+     Write-Host '   3. «Копировать всё» → вставьте текст в чат с ИИ.'
+     Write-Host ''
++    Write-Host '   Chrome — монитор 1 (chat.qwen.ai), Firefox — монитор 2 (temporary-mail.net).' -ForegroundColor DarkGray
++    Write-Host '   Профили: ...\QwenSessions\Chrome\_AI-Inspector и ...\QwenSessions\Firefox\_AI-Inspector.' -ForegroundColor DarkGray
+     Write-Host (("   Папка расширения: {0}") -f $extDir) -ForegroundColor DarkGray
+     Write-Host ''
+ }
+@@ -830,6 +954,61 @@ function Set-BrowserWindowLayout {
+     }
+ }
+ 
++# --------- окно браузера, запущенного с отдельным профилем (пункт 7) ----
++function Set-WindowForProfile {
++    param(
++        [string]$ProcessName,
++        [string]$ProfilePath,
++        [System.Drawing.Rectangle]$Rect,
++        [datetime]$Since,
++        [string]$Label
++    )
++
++    if (-not $ProfilePath -or $Rect.Width -le 0 -or $Rect.Height -le 0) { return }
++
++    $handle   = [IntPtr]::Zero
++    $deadline = (Get-Date).AddSeconds(45)
++
++    while ((Get-Date) -lt $deadline) {
++        try {
++            $procs = Get-CimInstance -ClassName Win32_Process -Filter ("Name='{0}.exe'" -f $ProcessName) -ErrorAction Stop
++        } catch {
++            $procs = @()
++        }
++
++        foreach ($p in $procs) {
++            $cl = $p.CommandLine
++            if (-not $cl) { continue }
++            if ($cl.IndexOf($ProfilePath, [System.StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
++
++            $proc = Get-Process -Id $p.ProcessId -ErrorAction SilentlyContinue
++            if (-not $proc) { continue }
++
++            try { if ($proc.StartTime -lt $Since) { continue } } catch { continue }
++            if ($proc.MainWindowHandle.ToInt64() -eq 0) { continue }
++
++            $handle = $proc.MainWindowHandle
++            break
++        }
++
++        if ($handle -ne [IntPtr]::Zero) { break }
++        Start-Sleep -Milliseconds 700
++    }
++
++    if ($handle -eq [IntPtr]::Zero) {
++        Write-Warn ("   {0}: окно не найдено — поставьте его вручную." -f $Label)
++        return
++    }
++
++    # применяем дважды: браузер может восстановить своё положение после старта
++    for ($pass = 1; $pass -le 2; $pass++) {
++        $flags = 0x0004 -bor 0x0010   # SWP_NOZORDER | SWP_NOACTIVATE
++        [void][Qwen.Native]::SetWindowPos($handle, [IntPtr]::Zero, $Rect.X, $Rect.Y, $Rect.Width, $Rect.Height, $flags)
++        if ($pass -lt 2) { Start-Sleep -Milliseconds 1500 }
++    }
++    Write-Ok ("   {0}: окно размещено." -f $Label)
++}
++
+ # ----------------------------- основной запуск --------------------------
+ function Invoke-Launch {
+     param(
+diff --git a/QwenSessions/README.md b/QwenSessions/README.md
+index 1858886..18b2748 100644
+--- a/QwenSessions/README.md
++++ b/QwenSessions/README.md
+@@ -90,14 +90,17 @@ $ProxyDomains = @('temporary-mail.net')
+ 
+ Открываются два отдельных окна с **отдельными профилями** `_AI-Inspector` (ваши обычные сессии не затрагиваются):
+ 
+-- **Chrome** — https://chat.qwen.ai с уже подключённым BlockSpy
+-- **Firefox** — https://temporary-mail.net с уже подключённым BlockSpy (и Censor Tracker, как обычно)
++- **Chrome** — https://chat.qwen.ai с уже подключённым BlockSpy (монитор 1)
++- **Firefox** — https://temporary-mail.net с уже подключённым BlockSpy и Censor Tracker (монитор 2), как в обычных сессиях: согласие уже дано, `temporary-mail.net` идёт через прокси
++
++Окна раскладываются так же, как сессии: Chrome — на основном мониторе, Firefox — на втором. Если монитор один, экран делится пополам: Chrome слева, Firefox справа.
+ 
+ ### Как пользоваться
+ 
+ 1. Нажмите на иконку 🧩 **BlockSpy** на панели браузера.
+ 2. Нажмите **«Включить выбор блоков»**.
+ 3. Наведите курсор на нужный блок страницы (он подсветится) и кликните по нему. Так можно собрать сколько угодно блоков — панель списка висит справа снизу.
++   Если курсор попал внутрь блока (например, в текст), нажмите **↑** — подсветка поднимется к родителю (карточка, секция, список); **↓** — вернёт к элементу под курсором. В подсказке рядом с курсором видно, какой элемент будет добавлен.
+ 4. Нажмите **«Копировать всё»**.
+ 5. Вставьте текст в чат с ИИ и напишите, что нужно автоматизировать.
+ 
+@@ -109,7 +112,7 @@ $ProxyDomains = @('temporary-mail.net')
+ - **Текст** блока
+ - URL страницы
+ 
+-Можно копировать и по одному: кнопка **HTML** — код блока, **CSS** — селектор. `Esc` — пауза выбора, повторный `Esc` — закрыть панель.
++Можно копировать и по одному: кнопка **HTML** — код блока, **CSS** — селектор. `Esc` — пауза выбора, повторный `Esc` — закрыть панель. `↑` / `←` — подняться к родителю блока, `↓` / `→` — вернуться к элементу под курсором.
+ 
+ ### Chrome: почему Chrome for Testing
+ 
+@@ -118,7 +121,7 @@ $ProxyDomains = @('temporary-mail.net')
+ - если установлен Chrome **старше 137** — запускает его с расширением;
+ - если Chrome **137+** — один раз скачивает **Chrome for Testing** (~170 МБ) в
+   `%LOCALAPPDATA%\QwenSessions\ChromeForTesting` и запускает инспектор в нём. Это официальная сборка Google для тестов, она поддерживает `--load-extension` и не трогает ваш обычный Chrome;
+-- если скачать не удалось — откроется страница с инструкцией: включить в `chrome://extensions` «Режим разработчика» и один раз нажать «Загрузить распакованное», выбрав папку `BlockSpy`. В этом профиле расширение останется после перезапуска.
++- если скачать не удалось — откроется страница с инструкцией: включить в `chrome://extensions` «Режим разработчика» и один раз нажать «Загрузить распакованное», выбрав папку `BlockSpy`. В этом профиле расширение останется после перезапуска — при следующих запусках пункта 7 скрипт увидит его и сразу откроет chat.qwen.ai, без страницы-инструкции.
+ 
+ ### Firefox: автозагрузка без подписи
+ 
+-- 
+2.39.5
+
