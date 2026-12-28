@@ -77,11 +77,33 @@
     });
   });
 
+  function copyFromPopup(text, count) {
+    function done(ok) {
+      if (ok) {
+        setStatus('Скопировано блоков: ' + count + '. Вставьте в чат с ИИ.');
+        return;
+      }
+      // последний шанс — пусть скопирует сама страница (панель BlockSpy на странице)
+      send({ cmd: 'copyAll' }, function (resp, err) {
+        if (err || !resp || !resp.ok) {
+          setStatus('Не удалось скопировать. Откройте панель BlockSpy на странице и нажмите 📋.', true);
+          return;
+        }
+        setStatus('Скопировано блоков: ' + count + '. Вставьте в чат с ИИ.');
+      });
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(function () { done(true); }, function () { done(false); });
+    } else {
+      done(false);
+    }
+  }
+
   copyBtn.addEventListener('click', function () {
-    send({ cmd: 'copyAll' }, function (resp, err) {
-      if (err || !resp) { setStatus('Не удалось скопировать.', true); return; }
-      if (!resp.ok) { setStatus('Список блоков пуст.', true); return; }
-      setStatus('Скопировано блоков: ' + resp.count + '. Вставьте в чат с ИИ.');
+    send({ cmd: 'getReport' }, function (resp, err) {
+      if (err || !resp) { setStatus('Не удалось получить список блоков.', true); return; }
+      if (!resp.ok || !resp.text) { setStatus('Список блоков пуст.', true); return; }
+      copyFromPopup(resp.text, resp.count);
     });
   });
 

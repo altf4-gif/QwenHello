@@ -13,11 +13,17 @@
   var hintEl = null;
   var hlEl = null;
   var tipEl = null;
+  var flashEl = null;
+  var flashTimer = null;
   var pauseBtn = null;
   var toastTimer = null;
   var hoverEl = null;
   var pendingMove = null;
   var moveScheduled = false;
+  var pickDepth = 0;
+  var lastDeepest = null;
+  var lastX = -1;
+  var lastY = -1;
 
   var CSS = [
     '* { box-sizing: border-box; }',
@@ -51,7 +57,8 @@
     '.mini:hover { background: #332d49; color: #fff; }',
     '.code { margin: 0; padding: 8px 9px; border-top: 1px solid #2c2840; background: #0f0d16; color: #c7c1e0; font: 11px/1.45 Consolas, monospace; white-space: pre-wrap; word-break: break-word; max-height: 170px; overflow: auto; }',
     '.hl { position: fixed; display: none; border: 2px solid #8b70ff; background: rgba(122, 92, 255, 0.12); border-radius: 4px; pointer-events: none; box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.35); }',
-    '.tip { position: fixed; display: none; max-width: 70vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; background: #17151f; color: #e7e2f8; border: 1px solid #4a4169; border-radius: 6px; padding: 3px 7px; font: 11px/1.3 Consolas, monospace; pointer-events: none; box-shadow: 0 4px 14px rgba(0, 0, 0, 0.4); }'
+    '.tip { position: fixed; display: none; max-width: 70vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; background: #17151f; color: #e7e2f8; border: 1px solid #4a4169; border-radius: 6px; padding: 3px 7px; font: 11px/1.3 Consolas, monospace; pointer-events: none; box-shadow: 0 4px 14px rgba(0, 0, 0, 0.4); }',
+    '.flash { position: fixed; display: none; border: 3px solid #46d17f; background: rgba(70, 209, 127, 0.12); border-radius: 4px; pointer-events: none; box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.35); }'
   ].join('\n');
 
   function ensureUI() {
@@ -89,9 +96,13 @@
     tipEl = document.createElement('div');
     tipEl.className = 'tip';
 
+    flashEl = document.createElement('div');
+    flashEl.className = 'flash';
+
     shadow.appendChild(panel);
     shadow.appendChild(hlEl);
     shadow.appendChild(tipEl);
+    shadow.appendChild(flashEl);
     document.documentElement.appendChild(host);
 
     listEl = shadow.getElementById('list');
@@ -138,7 +149,7 @@
   function defaultHint() {
     if (!state.active) { return 'BlockSpy выключен.'; }
     return state.capture
-      ? 'Наведите курсор на блок и кликните по нему. Esc — пауза.'
+      ? 'Наведите курсор на блок и кликните по нему. ↑ — взять родителя, Esc — пауза.'
       : 'Выбор на паузе. Нажмите ▶, чтобы продолжить.';
   }
 
@@ -176,6 +187,8 @@
   function setCapture(on) {
     if (!state.active && on) { state.active = true; }
     state.capture = !!on;
+    pickDepth = 0;
+    lastDeepest = null;
     if (pauseBtn) { pauseBtn.textContent = state.capture ? '⏸' : '▶'; }
     if (hintEl) {
       hintEl.className = 'hint';
@@ -201,6 +214,8 @@
 
   function onPointerMove(ev) {
     if (!state.capture) { return; }
+    lastX = ev.clientX;
+    lastY = ev.clientY;
     pendingMove = ev;
     if (moveScheduled) { return; }
     moveScheduled = true;
@@ -213,14 +228,58 @@
     });
   }
 
+  function climb(el, steps) {
+    var node = el;
+    for (var i = 0; i < steps && node && node.parentElement; i++) {
+      node = node.parentElement;
+    }
+    return node;
+  }
+
+  function deepestAtPoint(x, y) {
+    if (x < 0 || y < 0) { return null; }
+    var el = null;
+    try { el = document.elementFromPoint(x, y); } catch (e) { el = null; }
+    if (!el) { return null; }
+    if (host && (el === host || (host.contains && host.contains(el)))) { return null; }
+    try { if (el.getRootNode && el.getRootNode() !== document) { return null; } } catch (e) { return null; }
+    return el;
+  }
+
   function handleMove(ev) {
-    var el = pickElement(ev);
+    var deepest = pickElement(ev);
+    if (deepest !== lastDeepest) {
+      lastDeepest = deepest;
+      pickDepth = 0;
+    }
+    if (!deepest || deepest === document.documentElement) {
+      hoverEl = null;
+      hideHighlight();
+      return;
+    }
+    var el = climb(deepest, pickDepth);
     if (!el || el === document.documentElement) {
       hideHighlight();
       return;
     }
     hoverEl = el;
     drawHighlight(el, ev);
+  }
+
+  // ↑ или ← — подняться к родителю блока, ↓ или → — вернуться к элементу под курсором
+  function changeDepth(delta) {
+    if (!state.capture) { return; }
+    var deepest = deepestAtPoint(lastX, lastY);
+    if (!deepest) { deepest = lastDeepest; }
+    if (!deepest || deepest === document.documentElement) { return; }
+    var next = pickDepth + delta;
+    if (next < 0) { next = 0; }
+    var el = climb(deepest, next);
+    if (!el || el === document.documentElement) { return; }
+    pickDepth = next;
+    lastDeepest = deepest;
+    hoverEl = el;
+    drawHighlight(el, { clientX: lastX, clientY: lastY });
   }
 
   function drawHighlight(el, ev) {
@@ -234,7 +293,7 @@
     hlEl.style.height = Math.round(r.height) + 'px';
 
     tipEl.style.display = 'block';
-    tipEl.textContent = labelOf(el) + '  ' + Math.round(r.width) + '×' + Math.round(r.height);
+    tipEl.textContent = labelOf(el) + '  ' + Math.round(r.width) + '×' + Math.round(r.height) + (pickDepth > 0 ? '  (родитель +' + pickDepth + ')' : '');
     var x = ev.clientX + 14;
     var y = ev.clientY + 16;
     if (x + 260 > window.innerWidth) { x = Math.max(4, ev.clientX - 260); }
@@ -262,8 +321,10 @@
   function onPointerDown(ev) {
     if (!state.capture) { return; }
     if (ev.button !== 0) { return; }
-    var el = pickElement(ev);
-    if (!el) { return; }
+    var deepest = pickElement(ev);
+    if (!deepest) { return; }
+    var el = climb(deepest, pickDepth);
+    if (!el || el === document.documentElement) { return; }
     ev.preventDefault();
     ev.stopPropagation();
     if (ev.stopImmediatePropagation) { ev.stopImmediatePropagation(); }
@@ -279,15 +340,19 @@
   }
 
   function flash(el) {
+    // подсветка рисуется в нашей shadow-панели, а не в стилях страницы,
+    // чтобы не портить HTML блока, который копируется следом
+    if (!flashEl) { return; }
     try {
-      var prev = el.style.outline;
-      var prevOffset = el.style.outlineOffset;
-      el.style.outline = '3px solid #46d17f';
-      el.style.outlineOffset = '2px';
-      setTimeout(function () {
-        el.style.outline = prev;
-        el.style.outlineOffset = prevOffset;
-      }, 450);
+      var r = el.getBoundingClientRect();
+      if (r.width < 1 || r.height < 1) { return; }
+      flashEl.style.left = Math.round(r.left) + 'px';
+      flashEl.style.top = Math.round(r.top) + 'px';
+      flashEl.style.width = Math.round(r.width) + 'px';
+      flashEl.style.height = Math.round(r.height) + 'px';
+      flashEl.style.display = 'block';
+      if (flashTimer) { clearTimeout(flashTimer); }
+      flashTimer = setTimeout(function () { flashEl.style.display = 'none'; }, 450);
     } catch (e) { /* ignore */ }
   }
 
@@ -401,10 +466,11 @@
     return lines.join('\n');
   }
 
-  function copyText(text, okMessage) {
+  function copyText(text, okMessage, cb) {
     function done(ok) {
       if (ok) { toast(okMessage || 'Скопировано', 'ok'); }
       else { toast('Не удалось скопировать — попробуйте ещё раз', 'err'); }
+      if (cb) { try { cb(ok); } catch (e) { /* ignore */ } }
     }
     if (navigator.clipboard && navigator.clipboard.writeText) {
       navigator.clipboard.writeText(text).then(function () { done(true); }, function () { done(fallbackCopy(text)); });
@@ -513,6 +579,22 @@
   document.addEventListener('mousedown', blockEvent, true);
   document.addEventListener('click', blockEvent, true);
   document.addEventListener('keydown', function (ev) {
+    if (state.active && state.capture) {
+      if (ev.key === 'ArrowUp' || ev.key === 'ArrowLeft') {
+        changeDepth(1);
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (ev.stopImmediatePropagation) { ev.stopImmediatePropagation(); }
+        return;
+      }
+      if (ev.key === 'ArrowDown' || ev.key === 'ArrowRight') {
+        changeDepth(-1);
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (ev.stopImmediatePropagation) { ev.stopImmediatePropagation(); }
+        return;
+      }
+    }
     if (ev.key !== 'Escape' || !state.active) { return; }
     if (state.capture) { setCapture(false); }
     else { deactivate(); }
@@ -531,12 +613,20 @@
     } else if (msg.cmd === 'toggle') {
       if (state.active) { deactivate(); } else { activate(); }
       sendResponse(publicState());
+    } else if (msg.cmd === 'getReport') {
+      if (!state.blocks.length) {
+        sendResponse({ ok: false, count: 0, text: '' });
+      } else {
+        sendResponse({ ok: true, count: state.blocks.length, text: buildReport() });
+      }
     } else if (msg.cmd === 'copyAll') {
       if (!state.blocks.length) {
         sendResponse({ ok: false, count: 0, error: 'empty' });
       } else {
-        copyText(buildReport(), 'Скопировано блоков: ' + state.blocks.length);
-        sendResponse({ ok: true, count: state.blocks.length });
+        copyText(buildReport(), 'Скопировано блоков: ' + state.blocks.length, function (ok) {
+          sendResponse({ ok: ok, count: state.blocks.length, error: ok ? '' : 'copy' });
+        });
+        return true;   // ответ отправим из колбэка
       }
     } else if (msg.cmd === 'clear') {
       state.blocks = [];

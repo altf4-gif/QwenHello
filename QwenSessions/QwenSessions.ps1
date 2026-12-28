@@ -323,13 +323,63 @@ function Initialize-ChromeProfile {
     return [pscustomobject]@{ Path = $profilePath; IsNew = $isNew }
 }
 
-# --------------------------- профили Firefox ---------------------------
-function Initialize-FirefoxProfile {
-    param([int]$Index)
+# Профиль _AI-Inspector для пункта 7: имя профиля + восстановление вкладок
+function Initialize-ChromeInspectorProfile {
+    param([string]$ProfilePath)
 
-    $profilePath = Join-Path $FirefoxRoot ("Qwen-{0}" -f $Index)
-    $isNew       = -not (Test-Path -LiteralPath (Join-Path $profilePath 'prefs.js'))
-    New-Item -ItemType Directory -Force -Path $profilePath | Out-Null
+    $defaultDir = Join-Path $ProfilePath 'Default'
+    $prefsPath  = Join-Path $defaultDir 'Preferences'
+    $isNew      = -not (Test-Path -LiteralPath $prefsPath)
+
+    New-Item -ItemType Directory -Force -Path $defaultDir | Out-Null
+
+    if ($isNew) {
+        $prefs = [ordered]@{
+            profile = [ordered]@{ name = 'AI-Inspector' }
+            session = [ordered]@{ restore_on_startup = 1 }
+        }
+        $json = $prefs | ConvertTo-Json -Depth 5
+        [System.IO.File]::WriteAllText($prefsPath, $json, (New-Object System.Text.UTF8Encoding($false)))
+    } else {
+        Set-ChromeRestorePref -PrefsPath $prefsPath
+    }
+    return [pscustomobject]@{ Path = $ProfilePath; IsNew = $isNew }
+}
+
+# BlockSpy уже загружен в профиль вручную («Загрузить распакованное»)?
+function Test-ChromeBlockSpyInstalled {
+    param(
+        [string]$ProfilePath,
+        [string]$ExtensionPath
+    )
+
+    $prefsPath = Join-Path (Join-Path $ProfilePath 'Default') 'Preferences'
+    if (-not (Test-Path -LiteralPath $prefsPath)) { return $false }
+
+    try {
+        $obj = Get-Content -LiteralPath $prefsPath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+        if (-not $obj.PSObject.Properties['extensions']) { return $false }
+        $settings = $obj.extensions.settings
+        if (-not $settings) { return $false }
+        $want = $ExtensionPath.TrimEnd('\')
+        foreach ($prop in $settings.PSObject.Properties) {
+            $s = $prop.Value
+            if (-not $s) { continue }
+            $path = $s.path
+            if ($path -and ([string]$path).TrimEnd('\').Equals($want, [System.StringComparison]::OrdinalIgnoreCase)) { return $true }
+            if ($s.manifest -and $s.manifest.name) {
+                if (([string]$s.manifest.name).IndexOf('BlockSpy', [System.StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true }
+            }
+        }
+    } catch { }
+    return $false
+}
+
+# --------------------------- профили Firefox ---------------------------
+function Set-FirefoxProfileFiles {
+    param([string]$ProfilePath)
+
+    New-Item -ItemType Directory -Force -Path $ProfilePath | Out-Null
 
     # user.js применяется при каждом старте профиля — всегда перезаписываем
     $homeLine = 'user_pref("browser.startup.homepage", "' + $FirefoxUrl + '");'
@@ -347,11 +397,11 @@ function Initialize-FirefoxProfile {
         'user_pref("extensions.webextensions.ExtensionStorageIDB.enabled", false);',
         $homeLine
     )
-    [System.IO.File]::WriteAllLines((Join-Path $profilePath 'user.js'), [string[]]$lines, (New-Object System.Text.UTF8Encoding($false)))
+    [System.IO.File]::WriteAllLines((Join-Path $ProfilePath 'user.js'), [string[]]$lines, (New-Object System.Text.UTF8Encoding($false)))
 
     # Предустановленные настройки Censor Tracker: согласие + прокси для $ProxyDomains
     if ($CensorTrackerEnabled) {
-        $extDataDir  = Join-Path $profilePath ('browser-extension-data\' + $CensorTrackerId)
+        $extDataDir  = Join-Path $ProfilePath ('browser-extension-data\' + $CensorTrackerId)
         $storageFile = Join-Path $extDataDir 'storage.js'
         if (-not (Test-Path -LiteralPath $storageFile)) {
             New-Item -ItemType Directory -Force -Path $extDataDir | Out-Null
@@ -372,8 +422,24 @@ function Initialize-FirefoxProfile {
             [System.IO.File]::WriteAllText($storageFile, $json, (New-Object System.Text.UTF8Encoding($false)))
         }
     }
+}
 
+function Initialize-FirefoxProfile {
+    param([int]$Index)
+
+    $profilePath = Join-Path $FirefoxRoot ("Qwen-{0}" -f $Index)
+    $isNew       = -not (Test-Path -LiteralPath (Join-Path $profilePath 'prefs.js'))
+    Set-FirefoxProfileFiles -ProfilePath $profilePath
     return [pscustomobject]@{ Path = $profilePath; IsNew = $isNew }
+}
+
+# Профиль _AI-Inspector для пункта 7: те же user.js и предустановки Censor Tracker
+function Initialize-FirefoxInspectorProfile {
+    param([string]$ProfilePath)
+
+    $isNew = -not (Test-Path -LiteralPath (Join-Path $ProfilePath 'prefs.js'))
+    Set-FirefoxProfileFiles -ProfilePath $ProfilePath
+    return [pscustomobject]@{ Path = $ProfilePath; IsNew = $isNew }
 }
 
 # ------------------- BlockSpy: инспектор блоков для ИИ ------------------
@@ -608,6 +674,24 @@ function Invoke-InspectorMode {
     $extDir = Sync-BlockSpy
     Write-Host ("   BlockSpy: {0}" -f $extDir) -ForegroundColor DarkGray
 
+    # Куда ставить окна: Chrome — монитор 1, Firefox — монитор 2;
+    # если монитор один — делим его пополам (Chrome слева, Firefox справа).
+    $screens     = Get-ScreensInfo
+    $primaryArea = $screens.Primary.WorkingArea
+    $chromeRect  = $null
+    $ffRect      = $null
+    if ($screens.Secondary) {
+        $chromeRect = $primaryArea
+        $ffRect     = $screens.Secondary.WorkingArea
+    } else {
+        $half = [int][Math]::Floor(($primaryArea.Width - 3 * $Gap) / 2)
+        $h    = $primaryArea.Height - 2 * $Gap
+        if ($half -gt 0 -and $h -gt 0) {
+            $chromeRect = [System.Drawing.Rectangle]::new($primaryArea.X + $Gap, $primaryArea.Y + $Gap, $half, $h)
+            $ffRect     = [System.Drawing.Rectangle]::new($primaryArea.X + 2 * $Gap + $half, $primaryArea.Y + $Gap, $primaryArea.Width - $half - 3 * $Gap, $h)
+        }
+    }
+
     # ------------------------------ Chrome ------------------------------
     $chromeExe   = Find-BrowserPath -Kind 'chrome'
     $chromeMajor = 0
@@ -616,22 +700,35 @@ function Invoke-InspectorMode {
     $chrome = Resolve-ChromeForInspector -InstalledChrome $chromeExe -Major $chromeMajor
 
     $chromeProfile = Join-Path $ChromeRoot '_AI-Inspector'
-    New-Item -ItemType Directory -Force -Path $chromeProfile | Out-Null
+    Initialize-ChromeInspectorProfile -ProfilePath $chromeProfile | Out-Null
 
     if ($chrome) {
         $argList = @(
             "--user-data-dir=`"$chromeProfile`"",
             '--no-first-run',
-            '--no-default-browser-check',
-            '--start-maximized',
-            "--load-extension=`"$extDir`""
+            '--no-default-browser-check'
         )
+        if ($chromeRect) {
+            $argList += ("--window-position={0},{1}" -f $chromeRect.X, $chromeRect.Y)
+            $argList += ("--window-size={0},{1}" -f $chromeRect.Width, $chromeRect.Height)
+        } else {
+            $argList += '--start-maximized'
+        }
+
+        $chromeSince = (Get-Date).AddSeconds(-2)
 
         if ($chrome.AutoLoad) {
+            $argList += "--load-extension=`"$extDir`""
             $argList += '--new-window'
             $argList += $ChromeUrl
             Start-Process -FilePath $chrome.Exe -ArgumentList $argList | Out-Null
             Write-Ok ("   Chrome: окно с BlockSpy открыто ({0})." -f $chrome.Label)
+        } elseif (Test-ChromeBlockSpyInstalled -ProfilePath $chromeProfile -ExtensionPath $extDir) {
+            # расширение уже загружено вручную в этот профиль — просто открываем сайт
+            $argList += '--new-window'
+            $argList += $ChromeUrl
+            Start-Process -FilePath $chrome.Exe -ArgumentList $argList | Out-Null
+            Write-Ok '   Chrome: BlockSpy уже подключён в профиле AI-Inspector — окно открыто.'
         } else {
             $helpPath = Join-Path $extDir 'help.html'
             try { $helpUrl = ([System.Uri]::new($helpPath)).AbsoluteUri } catch { $helpUrl = $helpPath }
@@ -640,6 +737,10 @@ function Invoke-InspectorMode {
             Start-Process -FilePath $chrome.Exe -ArgumentList $argList | Out-Null
             Write-Warn '   Chrome: расширение не удалось подключить автоматически.'
             Write-Warn '   Открыл инструкцию: включите режим разработчика и загрузите папку BlockSpy (один раз).'
+        }
+
+        if ($chromeRect) {
+            Set-WindowForProfile -ProcessName 'chrome' -ProfilePath $chromeProfile -Rect $chromeRect -Since $chromeSince -Label 'Chrome (инспектор)'
         }
     } else {
         Write-Warn '   Chrome: не найден, и Chrome for Testing скачать не удалось.'
@@ -651,13 +752,28 @@ function Invoke-InspectorMode {
         Write-Warn '   Firefox: не найден. Chrome-часть работает без него.'
     } else {
         $firefoxLaunchExe = $firefoxExe
-        $runtimeExe = $null
-        try { $runtimeExe = Ensure-FirefoxRuntime -SourceExe $firefoxExe } catch { }
+        $runtimeExe       = $null
+
+        try {
+            if ($CensorTrackerEnabled) {
+                # приватная копия FirefoxRuntime + политика Censor Tracker (как в обычных сессиях)
+                $runtimeExe = Initialize-FirefoxRuntime -SourceExe $firefoxExe
+            } else {
+                $runtimeExe = Ensure-FirefoxRuntime -SourceExe $firefoxExe
+            }
+        } catch {
+            Write-Warn ('   Firefox: не удалось подготовить приватную копию — ' + $_.Exception.Message)
+            $runtimeExe = $null
+        }
+        if ($runtimeExe -and ($runtimeExe -eq $firefoxExe)) { $runtimeExe = $null }   # копия не удалась
 
         if ($runtimeExe) {
+            $firefoxLaunchExe = $runtimeExe
+            if ($CensorTrackerEnabled) {
+                Write-Ok '   Firefox: Censor Tracker и прокси для temporary-mail.net включены (как в обычных сессиях).'
+            }
             try {
                 Initialize-BlockSpyAutoConfig -RuntimeDir (Split-Path -Parent $runtimeExe) -ExtensionPath $extDir
-                $firefoxLaunchExe = $runtimeExe
                 Write-Ok '   Firefox: BlockSpy подключится автоматически при старте.'
             } catch {
                 Write-Warn ('   Firefox: не удалось настроить автозагрузку BlockSpy — ' + $_.Exception.Message)
@@ -666,10 +782,16 @@ function Invoke-InspectorMode {
             Write-Warn '   Firefox: приватная копия недоступна, расширение придётся загрузить вручную (about:debugging).'
         }
 
-        $ffProfile = Join-Path $FirefoxRoot '_AI-Inspector'
-        New-Item -ItemType Directory -Force -Path $ffProfile | Out-Null
-        Start-Process -FilePath $firefoxLaunchExe -ArgumentList @('-no-remote', '-profile', "`"$ffProfile`"", $FirefoxUrl) | Out-Null
+        # профиль _AI-Inspector: те же user.js и предустановки Censor Tracker, что у обычных сессий
+        $ffInfo  = Initialize-FirefoxInspectorProfile -ProfilePath (Join-Path $FirefoxRoot '_AI-Inspector')
+        $ffSince = (Get-Date).AddSeconds(-2)
+        $ffArgs  = @('-no-remote', '-profile', "`"$($ffInfo.Path)`"")
+        if ($ffInfo.IsNew) { $ffArgs += $FirefoxUrl }
+        Start-Process -FilePath $firefoxLaunchExe -ArgumentList $ffArgs | Out-Null
         Write-Ok '   Firefox: окно открыто.'
+        if ($ffRect) {
+            Set-WindowForProfile -ProcessName 'firefox' -ProfilePath $ffInfo.Path -Rect $ffRect -Since $ffSince -Label 'Firefox (инспектор)'
+        }
     }
 
     Write-Host ''
@@ -680,6 +802,8 @@ function Invoke-InspectorMode {
     Write-Host '   2. «Включить выбор блоков» → кликните по нужным блокам страницы.'
     Write-Host '   3. «Копировать всё» → вставьте текст в чат с ИИ.'
     Write-Host ''
+    Write-Host '   Chrome — монитор 1 (chat.qwen.ai), Firefox — монитор 2 (temporary-mail.net).' -ForegroundColor DarkGray
+    Write-Host '   Профили: ...\QwenSessions\Chrome\_AI-Inspector и ...\QwenSessions\Firefox\_AI-Inspector.' -ForegroundColor DarkGray
     Write-Host (("   Папка расширения: {0}") -f $extDir) -ForegroundColor DarkGray
     Write-Host ''
 }
@@ -828,6 +952,61 @@ function Set-BrowserWindowLayout {
     } else {
         Write-Ok ("   {0}: окон размещено: {1}." -f $Label, $map.Count)
     }
+}
+
+# --------- окно браузера, запущенного с отдельным профилем (пункт 7) ----
+function Set-WindowForProfile {
+    param(
+        [string]$ProcessName,
+        [string]$ProfilePath,
+        [System.Drawing.Rectangle]$Rect,
+        [datetime]$Since,
+        [string]$Label
+    )
+
+    if (-not $ProfilePath -or $Rect.Width -le 0 -or $Rect.Height -le 0) { return }
+
+    $handle   = [IntPtr]::Zero
+    $deadline = (Get-Date).AddSeconds(45)
+
+    while ((Get-Date) -lt $deadline) {
+        try {
+            $procs = Get-CimInstance -ClassName Win32_Process -Filter ("Name='{0}.exe'" -f $ProcessName) -ErrorAction Stop
+        } catch {
+            $procs = @()
+        }
+
+        foreach ($p in $procs) {
+            $cl = $p.CommandLine
+            if (-not $cl) { continue }
+            if ($cl.IndexOf($ProfilePath, [System.StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
+
+            $proc = Get-Process -Id $p.ProcessId -ErrorAction SilentlyContinue
+            if (-not $proc) { continue }
+
+            try { if ($proc.StartTime -lt $Since) { continue } } catch { continue }
+            if ($proc.MainWindowHandle.ToInt64() -eq 0) { continue }
+
+            $handle = $proc.MainWindowHandle
+            break
+        }
+
+        if ($handle -ne [IntPtr]::Zero) { break }
+        Start-Sleep -Milliseconds 700
+    }
+
+    if ($handle -eq [IntPtr]::Zero) {
+        Write-Warn ("   {0}: окно не найдено — поставьте его вручную." -f $Label)
+        return
+    }
+
+    # применяем дважды: браузер может восстановить своё положение после старта
+    for ($pass = 1; $pass -le 2; $pass++) {
+        $flags = 0x0004 -bor 0x0010   # SWP_NOZORDER | SWP_NOACTIVATE
+        [void][Qwen.Native]::SetWindowPos($handle, [IntPtr]::Zero, $Rect.X, $Rect.Y, $Rect.Width, $Rect.Height, $flags)
+        if ($pass -lt 2) { Start-Sleep -Milliseconds 1500 }
+    }
+    Write-Ok ("   {0}: окно размещено." -f $Label)
 }
 
 # ----------------------------- основной запуск --------------------------
