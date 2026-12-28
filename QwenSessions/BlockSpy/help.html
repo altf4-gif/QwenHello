@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>BlockSpy — как подключить</title>
+<style>
+  body { margin: 0; background: #14121c; color: #ece9f7; font: 15px/1.55 "Segoe UI", system-ui, sans-serif; }
+  .wrap { max-width: 780px; margin: 0 auto; padding: 32px 22px 60px; }
+  h1 { font-size: 26px; margin: 0 0 6px; }
+  .sub { color: #9d97b8; margin-bottom: 26px; }
+  h2 { font-size: 18px; margin: 28px 0 8px; }
+  p, li { color: #cfc9e4; }
+  code, .path { font-family: Consolas, monospace; background: #221f2e; border: 1px solid #35304c; border-radius: 6px; padding: 1px 6px; font-size: 13px; }
+  .path { display: block; padding: 10px 12px; margin: 10px 0; word-break: break-all; color: #b7a6ff; }
+  button { background: #6c4cf1; color: #fff; border: 0; border-radius: 8px; padding: 8px 14px; font: inherit; cursor: pointer; }
+  button:hover { background: #7d60f5; }
+  ol { padding-left: 22px; }
+  li { margin: 4px 0; }
+  .note { background: #1d1a28; border: 1px solid #2c2840; border-radius: 10px; padding: 14px 16px; margin: 18px 0; }
+  .ok { color: #9fe3b8; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>🧩 BlockSpy</h1>
+  <div class="sub">Инспектор блоков: выделяйте элементы страницы и копируйте их код для ИИ.</div>
+
+  <div class="note" id="auto">
+    Если вы запустили пункт <b>7 «Помоги ИИ доделать»</b> в QwenSessions — расширение уже подключено автоматически,
+    и эта страница не нужна. Инструкция ниже — запасной вариант.
+  </div>
+
+  <h2>Папка расширения</h2>
+  <div class="path" id="extPath">…</div>
+  <button id="copyPath">Скопировать путь</button>
+
+  <h2>Chrome (если расширение не появилось само)</h2>
+  <ol>
+    <li>Откройте <code>chrome://extensions</code>.</li>
+    <li>Включите <b>Режим разработчика</b> (переключатель справа сверху).</li>
+    <li>Нажмите <b>Загрузить распакованное</b> и выберите папку <code>BlockSpy</code> (путь выше).</li>
+    <li>Расширение останется в этом профиле после перезапуска браузера.</li>
+  </ol>
+
+  <h2>Firefox (если расширение не появилось само)</h2>
+  <ol>
+    <li>Откройте <code>about:debugging#/runtime/this-firefox</code>.</li>
+    <li>Нажмите <b>Загрузить временное дополнение…</b>.</li>
+    <li>Выберите файл <code>manifest.json</code> в папке <code>BlockSpy</code>.</li>
+    <li class="ok">Временное дополнение работает до закрытия браузера. При запуске через QwenSessions оно подключается автоматически.</li>
+  </ol>
+
+  <h2>Как пользоваться</h2>
+  <ol>
+    <li>Нажмите на иконку 🧩 <b>BlockSpy</b> на панели браузера.</li>
+    <li>Нажмите <b>«Включить выбор блоков»</b>.</li>
+    <li>Наведите курсор на нужный блок и кликните по нему. Так можно собрать несколько блоков.</li>
+    <li>Нажмите <b>«Копировать всё»</b> — в буфере окажется текст с HTML, CSS-селекторами и XPath всех блоков.</li>
+    <li>Вставьте этот текст в чат с ИИ и опишите, что нужно автоматизировать.</li>
+  </ol>
+
+  <div class="note">
+    Esc — пауза выбора. Повторное нажатие Esc закрывает панель. Кнопка 📋 рядом с каждым блоком копирует его HTML,
+    кнопка CSS — селектор.
+  </div>
+</div>
+<script>
+  (function () {
+    var p = decodeURIComponent(location.pathname || '');
+    if (/^\/[A-Za-z]:/.test(p)) { p = p.slice(1); }
+    p = p.replace(/\//g, '\\');
+    p = p.replace(/\\help\.html?$/i, '');
+    var el = document.getElementById('extPath');
+    el.textContent = p || 'папка BlockSpy рядом с QwenSessions.bat';
+    document.getElementById('copyPath').addEventListener('click', function () {
+      var text = el.textContent;
+      function ok() { document.getElementById('copyPath').textContent = 'Скопировано'; }
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(ok, fallback);
+      } else { fallback(); }
+      function fallback() {
+        var ta = document.createElement('textarea');
+        ta.value = text;
+        document.body.appendChild(ta);
+        ta.select();
+        try { document.execCommand('copy'); ok(); } catch (e) {}
+        ta.remove();
+      }
+    });
+  })();
+</script>
+</body>
+</html>
