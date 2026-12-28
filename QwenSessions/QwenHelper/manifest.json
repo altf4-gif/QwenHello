@@ -1,0 +1,32 @@
+{
+  "manifest_version": 3,
+  "name": "QwenHelper — автопомощник сессий",
+  "short_name": "QwenHelper",
+  "version": "1.1.0",
+  "description": "Следит за загрузкой сайта (не загрузился за 10 секунд — повтор, не трогает капчу), жмёт «Зарегистрироваться» на Qwen и подбирает gmail на temporary-mail.",
+  "permissions": ["tabs"],
+  "background": {
+    "service_worker": "background.js",
+    "scripts": ["background.js"]
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://chat.qwen.ai/*"],
+      "js": ["qwen.js"],
+      "run_at": "document_end",
+      "all_frames": false
+    },
+    {
+      "matches": ["https://temporary-mail.net/*", "http://temporary-mail.net/*"],
+      "js": ["tempmail.js"],
+      "run_at": "document_end",
+      "all_frames": false
+    }
+  ],
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "qwenhelper@qwen.local",
+      "strict_min_version": "115.0"
+    }
+  }
+}
